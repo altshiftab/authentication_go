@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -76,11 +75,10 @@ func TestMain(m *testing.M) {
 	defaultHttpServer = httptest.NewServer(mux)
 	defer defaultHttpServer.Close()
 
-	code := m.Run()
+	m.Run()
 	if db != nil {
 		_ = db.Close()
 	}
-	os.Exit(code)
 }
 
 func TestEndpoint(t *testing.T) {
