@@ -68,6 +68,9 @@ type Config struct {
 	// UnknownAddressSignIn answers a sign-in by an address with no account; see
 	// WithUnknownAddressSignIn.
 	UnknownAddressSignIn UnknownAddressSignIn
+
+	// SignInHeaders are added to every account's sign-in; see WithSignInHeaders.
+	SignInHeaders []*muxResponse.HeaderEntry
 }
 
 // SignIn is a sign-in by an address the session manager finds no account for, as it hands it to
@@ -232,6 +235,16 @@ func WithRecordAuthenticationDetails(recordAuthenticationDetails bool) Option {
 func WithInsertAuthenticationWithDetails(insertAuthenticationWithDetails func(ctx context.Context, accountId string, idTokenHash []byte, expirationDuration time.Duration, metadata *authenticationPkg.ClientMetadata, details *authenticationPkg.Details, database *sql.DB) (*authenticationPkg.Authentication, error)) Option {
 	return func(config *Config) {
 		config.InsertAuthenticationWithDetails = insertAuthenticationWithDetails
+	}
+}
+
+// WithSignInHeaders has every sign-in that starts an account's session answer with the headers
+// too, after the session's own: a cookie of the service's that the session supersedes, expired. A
+// sign-in by an address with no account is answered by UnknownAddressSignIn alone, and a session
+// renewed is no sign-in; neither has them.
+func WithSignInHeaders(headers ...*muxResponse.HeaderEntry) Option {
+	return func(config *Config) {
+		config.SignInHeaders = headers
 	}
 }
 

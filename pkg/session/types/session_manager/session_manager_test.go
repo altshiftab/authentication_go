@@ -2310,3 +2310,71 @@ func TestManager_UnknownAddressSignIn(t *testing.T) {
 		})
 	}
 }
+
+// Every account's sign-in answers with the headers WithSignInHeaders gives, after the session's
+// own, each a copy of its own; a sign-in by an address with no account has the function's answer
+// alone.
+func TestManager_SignInHeaders(t *testing.T) {
+	t.Parallel()
+
+	signer := newTestSigner(t)
+	cleared := &response.HeaderEntry{Name: "Set-Cookie", Value: "__Host-handoff=; Max-Age=0"}
+	answer := &response.Response{Headers: []*response.HeaderEntry{{Name: "Set-Cookie", Value: "hand-off=a"}}}
+
+	testCases := []struct {
+		name        string
+		stubs       *stubs
+		unset       bool
+		wantCleared bool
+	}{
+		{name: "an account", stubs: &stubs{account: newAccount(), authentication: newAuthentication()}, wantCleared: true},
+		{name: "an account, and no headers", stubs: &stubs{account: newAccount(), authentication: newAuthentication()}, unset: true},
+		{name: "no account", stubs: &stubs{selectErr: sql.ErrNoRows}},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			options := []session_manager_config.Option{
+				session_manager_config.WithUnknownAddressSignIn(
+					func(context.Context, *session_manager_config.SignIn) (*response.Response, *response_error.ResponseError) {
+						return answer, nil
+					},
+				),
+			}
+			if !testCase.unset {
+				options = append(options, session_manager_config.WithSignInHeaders(cleared, nil))
+			}
+			m := newManager(t, signer, testCase.stubs, options...)
+			t.Cleanup(func() { _ = m.Db.Close() })
+
+			got, responseError := m.CreateSession(t.Context(), authentication_method.Sso, testEmail, []byte("hash"))
+			if responseError != nil || got == nil {
+				t.Fatalf("%s: %+v, %+v", testCase.name, got, responseError)
+			}
+
+			var found []*response.HeaderEntry
+			for _, header := range got.Headers {
+				if header != nil && header.Value == cleared.Value {
+					found = append(found, header)
+				}
+			}
+			if !testCase.wantCleared {
+				if len(found) != 0 {
+					t.Errorf("%s: headers %+v, want none of the sign-in headers", testCase.name, got.Headers)
+				}
+				return
+			}
+			if len(found) != 1 || got.Headers[len(got.Headers)-1] != found[0] {
+				t.Fatalf("%s: headers %+v, want the sign-in header once, last", testCase.name, got.Headers)
+			}
+			if !strings.HasPrefix(got.Headers[0].Value, m.CookieName+"=") {
+				t.Errorf("%s: first header %+v, want the session cookie", testCase.name, got.Headers[0])
+			}
+			if found[0] == cleared {
+				t.Errorf("%s: the configured header itself, not a copy", testCase.name)
+			}
+		})
+	}
+}

@@ -80,6 +80,7 @@ type Manager struct {
 	insertAuthenticationWithDetails func(ctx context.Context, accountId string, idTokenHash []byte, expirationDuration time.Duration, metadata *authenticationPkg.ClientMetadata, details *authenticationPkg.Details, database *sql.DB) (*authenticationPkg.Authentication, error)
 	insertDbscChallenge             func(ctx context.Context, challenge string, authenticationId string, expirationDuration time.Duration, db *sql.DB) error
 	unknownAddressSignIn            session_manager_config.UnknownAddressSignIn
+	signInHeaders                   []*response.HeaderEntry
 }
 
 // returnUrlContextKey is where ContextWithReturnUrl keeps the address.
@@ -457,23 +458,29 @@ func (m *Manager) CreateSession(
 		}
 	}
 
-	return &response.Response{
-		Headers: []*response.HeaderEntry{
-			{
-				Name:  setCookieHeaderName,
-				Value: sessionCookie.String(),
-			},
-			{
-				Name: session.DbscSessionRegistrationHeaderName,
-				Value: fmt.Sprintf(
-					"(%s); path=\"%s\"; challenge=\"%s\"",
-					strings.Join(dbscAlgs, " "),
-					dbscRegisterPath,
-					dbscChallenge,
-				),
-			},
+	headers := []*response.HeaderEntry{
+		{
+			Name:  setCookieHeaderName,
+			Value: sessionCookie.String(),
 		},
-	}, nil
+		{
+			Name: session.DbscSessionRegistrationHeaderName,
+			Value: fmt.Sprintf(
+				"(%s); path=\"%s\"; challenge=\"%s\"",
+				strings.Join(dbscAlgs, " "),
+				dbscRegisterPath,
+				dbscChallenge,
+			),
+		},
+	}
+	// Copies, so that what a sign-in endpoint does to its response is not every later sign-in's.
+	for _, header := range m.signInHeaders {
+		if header != nil {
+			headers = append(headers, &response.HeaderEntry{Name: header.Name, Value: header.Value, Overwrite: header.Overwrite})
+		}
+	}
+
+	return &response.Response{Headers: headers}, nil
 }
 
 func (m *Manager) RefreshSession(
@@ -1035,5 +1042,6 @@ func New(
 		insertAuthenticationWithDetails: config.InsertAuthenticationWithDetails,
 		insertDbscChallenge:             config.InsertDbscChallenge,
 		unknownAddressSignIn:            config.UnknownAddressSignIn,
+		signInHeaders:                   config.SignInHeaders,
 	}, nil
 }
