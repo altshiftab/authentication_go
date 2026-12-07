@@ -403,10 +403,15 @@ func New(
 							AudienceComparer: comparer.NewEqualComparer(audience),
 						},
 					},
+					// The roles are optional to state: a token omits an empty list of them, and an
+					// account holding no role -- someone signed in for who they are, not for what
+					// they may do -- is still somebody. Whether the roles admit the request is the
+					// parser's to decide (Admits), which refuses a token without any wherever it
+					// requires one.
 					Settings: map[string]setting.Setting{
 						"amr":   setting.Required,
 						"azp":   setting.Optional,
-						"roles": setting.Required,
+						"roles": setting.Optional,
 					},
 					// How the holder came by the token is part of what the token is authorized
 					// for, not merely something it reports: an authorizer built for browser

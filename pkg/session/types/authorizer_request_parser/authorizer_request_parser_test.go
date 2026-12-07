@@ -52,6 +52,12 @@ func makeCookieWithMethods(signer altshiftCryptoInterfaces.NamedSigner, methods 
 
 // makeCookieOfKey is makeCookieWithMethods for a session naming the registered key it was minted by.
 func makeCookieOfKey(signer altshiftCryptoInterfaces.NamedSigner, apiKeyId string, methods ...string) string {
+	return makeSessionCookie(signer, apiKeyId, []string{role}, methods...)
+}
+
+// makeSessionCookie is makeCookieOfKey for a session holding the roles, which an empty list leaves
+// out of the token altogether.
+func makeSessionCookie(signer altshiftCryptoInterfaces.NamedSigner, apiKeyId string, roles []string, methods ...string) string {
 	if utils.IsNil(signer) {
 		panic(altshiftErrors.NewWithTrace(nil_error.New("signer")))
 	}
@@ -72,7 +78,7 @@ func makeCookieOfKey(signer altshiftCryptoInterfaces.NamedSigner, apiKeyId strin
 		// NOTE: Not checked anywhere.
 		AuthenticatedAt: numeric_date.New(time.Now()),
 		AuthorizedParty: fmt.Sprintf("%s:test-tenant-name", tenantId),
-		Roles:           []string{role},
+		Roles:           roles,
 	}
 	sessionToken, err := session_token.Parse(sessionClaims)
 	if err != nil {
@@ -119,6 +125,8 @@ func TestParser_Parse(t *testing.T) {
 		wantClientError       error
 		wantProblemDetail     *problem_detail.Detail
 		unauthenticated       bool
+		// noRoles is a session whose account holds no role, its token stating none.
+		noRoles bool
 	}{
 		{
 			name:            "unauthenticated request",
@@ -156,6 +164,34 @@ func TestParser_Parse(t *testing.T) {
 			},
 			parserRoles: []string{"other-role"},
 		},
+		{
+			name:    "authenticated request without roles, no restrictions",
+			noRoles: true,
+		},
+		{
+			name:           "authenticated request without roles, tenant id match",
+			parserTenantId: tenantId,
+			noRoles:        true,
+		},
+		{
+			name: "authenticated request without roles, roles required",
+			wantProblemDetail: &problem_detail.Detail{
+				Status: http.StatusForbidden,
+				Detail: "None of the session token's roles match the allowed roles.",
+			},
+			parserRoles: []string{role},
+			noRoles:     true,
+		},
+		{
+			name: "authenticated request without roles, super admin roles",
+			wantProblemDetail: &problem_detail.Detail{
+				Status: http.StatusForbidden,
+				Detail: "None of the session token's roles match the allowed roles.",
+			},
+			parserRoles:           []string{"other-role"},
+			parserSuperAdminRoles: []string{role},
+			noRoles:               true,
+		},
 	}
 
 	for _, testCase := range testCases {
@@ -168,10 +204,11 @@ func TestParser_Parse(t *testing.T) {
 			}
 
 			if !testCase.unauthenticated {
-				request.Header.Set(
-					"Cookie",
-					makeCookie(method),
-				)
+				cookie := makeCookie(method)
+				if testCase.noRoles {
+					cookie = makeSessionCookie(method, "", nil, authentication_method.Sso)
+				}
+				request.Header.Set("Cookie", cookie)
 			}
 
 			parser, err := New(
