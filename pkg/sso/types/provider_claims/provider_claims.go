@@ -229,3 +229,47 @@ func (c *MicrosoftClaims) VerifiedEmailAddress() (string, error) {
 
 	return c.Email, nil
 }
+
+// OidcClaims are an OpenID provider's standard claims (OpenID Connect Core §2 and §5.1), for a
+// provider that names no organization: an authentication_go service's own, which a login signing in
+// through another -- a tenant's through the central one -- reads its ID tokens as.
+//
+// The address is taken only where the provider states it verified, as with Google. The provider
+// names no organization, so WithRequireOrganization refuses every account read as these.
+type OidcClaims struct {
+	Email         string   `json:"email"`
+	EmailVerified bool     `json:"email_verified"`
+	Sub           string   `json:"sub"`
+	Amr           []string `json:"amr,omitzero"`
+	Acr           string   `json:"acr,omitzero"`
+	AuthTime      int64    `json:"auth_time,omitzero"`
+}
+
+func (c *OidcClaims) Subject() string {
+	return c.Sub
+}
+
+// OrganizationIdentifier is empty: the standard claims name no organization.
+func (c *OidcClaims) OrganizationIdentifier() string {
+	return ""
+}
+
+func (c *OidcClaims) AuthenticationContext() *AuthenticationContext {
+	return &AuthenticationContext{MethodReferences: c.Amr, ContextClass: c.Acr, AuthenticatedAt: c.AuthTime}
+}
+
+func (c *OidcClaims) VerifiedEmailAddress() (string, error) {
+	if c.Email == "" {
+		return "", altshiftErrors.NewWithTrace(
+			fmt.Errorf("%w (email address is empty)", ssoErrors.ErrForbiddenUser),
+		)
+	}
+
+	if !c.EmailVerified {
+		return "", altshiftErrors.NewWithTrace(
+			fmt.Errorf("%w (email address not verified)", ssoErrors.ErrForbiddenUser),
+		)
+	}
+
+	return c.Email, nil
+}

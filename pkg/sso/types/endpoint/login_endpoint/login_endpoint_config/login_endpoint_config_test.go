@@ -1,6 +1,7 @@
 package login_endpoint_config
 
 import (
+	"slices"
 	"testing"
 	"time"
 )
@@ -44,6 +45,24 @@ func TestOptions(t *testing.T) {
 			check: func(t *testing.T, config *Config) {
 				if config.OauthFlowDuration != time.Minute {
 					t.Errorf("oauth flow duration: got %v", config.OauthFlowDuration)
+				}
+			},
+		},
+		{
+			name:   "with nonce",
+			option: WithNonce(true),
+			check: func(t *testing.T, config *Config) {
+				if !config.Nonce {
+					t.Error("nonce: got false")
+				}
+			},
+		},
+		{
+			name:   "with allowed redirect hosts",
+			option: WithAllowedRedirectHosts("dd.acme.example.com", "login.acme.example.com"),
+			check: func(t *testing.T, config *Config) {
+				if !slices.Equal(config.AllowedRedirectHosts, []string{"dd.acme.example.com", "login.acme.example.com"}) {
+					t.Errorf("allowed redirect hosts: got %q", config.AllowedRedirectHosts)
 				}
 			},
 		},

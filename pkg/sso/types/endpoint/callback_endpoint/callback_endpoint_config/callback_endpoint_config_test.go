@@ -3,6 +3,7 @@ package callback_endpoint_config
 import (
 	"context"
 	"database/sql"
+	"slices"
 	"testing"
 	"time"
 
@@ -133,6 +134,29 @@ func TestOptions(t *testing.T) {
 
 		if category := config.ClassifyOauthError(nil); category != oauth_error.CategoryUnavailable {
 			t.Errorf("category: got %v", category)
+		}
+	})
+
+	t.Run("with issuers", func(t *testing.T) {
+		t.Parallel()
+
+		want := []string{"https://login.example.com", "https://login.example.org"}
+		if config := New(WithIssuers(want...)); !slices.Equal(config.Issuers, want) {
+			t.Errorf("issuers: got %q, want %q", config.Issuers, want)
+		}
+		if config := New(); config.Issuers != nil {
+			t.Errorf("issuers by default: got %q, want none", config.Issuers)
+		}
+	})
+
+	t.Run("with require nonce", func(t *testing.T) {
+		t.Parallel()
+
+		if config := New(WithRequireNonce(true)); !config.RequireNonce {
+			t.Errorf("require nonce: got false")
+		}
+		if config := New(); config.RequireNonce {
+			t.Errorf("require nonce by default: got true")
 		}
 	})
 }

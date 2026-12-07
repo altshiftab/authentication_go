@@ -3,6 +3,7 @@ package callback_endpoint
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/json/v2"
 	"errors"
@@ -25,6 +26,7 @@ import (
 	"github.com/altshiftab/authentication_go/pkg/session/types/session_manager"
 	ssoErrors "github.com/altshiftab/authentication_go/pkg/sso/errors"
 	"github.com/altshiftab/authentication_go/pkg/sso/errors/oauth_error"
+	"github.com/altshiftab/authentication_go/pkg/sso/nonce"
 	"github.com/altshiftab/authentication_go/pkg/sso/types/endpoint/callback_endpoint/callback_endpoint_config"
 	"github.com/altshiftab/authentication_go/pkg/sso/types/endpoint/problem_detail_endpoint/access_denied_endpoint"
 	"github.com/altshiftab/authentication_go/pkg/sso/types/endpoint/problem_detail_endpoint/sign_in_cancelled_endpoint"
@@ -49,8 +51,12 @@ import (
 	altshiftHttpTypes "github.com/altshiftab/utils_go/pkg/http/types"
 	"github.com/altshiftab/utils_go/pkg/http/types/problem_detail"
 	"github.com/altshiftab/utils_go/pkg/http/types/problem_detail/problem_detail_config"
+	"github.com/altshiftab/utils_go/pkg/interfaces/comparer"
 	altshiftJws "github.com/altshiftab/utils_go/pkg/json/jose/jws"
 	authenticatorPkg "github.com/altshiftab/utils_go/pkg/json/jose/jwt/types/authenticator"
+	"github.com/altshiftab/utils_go/pkg/json/jose/jwt/types/claims/registered_claims"
+	"github.com/altshiftab/utils_go/pkg/json/jose/jwt/types/validator/registered_claims_validator"
+	"github.com/altshiftab/utils_go/pkg/json/jose/jwt/types/validator/setting"
 	altshiftOauth2 "github.com/altshiftab/utils_go/pkg/oauth2"
 	altshiftOauth2Config "github.com/altshiftab/utils_go/pkg/oauth2/types/config"
 	altshiftReflect "github.com/altshiftab/utils_go/pkg/reflect"
@@ -115,6 +121,12 @@ type Endpoint[T provider_claims.ProviderClaims] struct {
 	RequireOrganization                  bool
 	AllowedOrganizations                 []string
 	RequireEmailDomainOwnerVerified      bool
+	// Issuers, where set, are what every ID token's "iss" is held to, with its "aud" to the client
+	// id and its "exp"; see callback_endpoint_config.WithIssuers.
+	Issuers []string
+	// RequireNonce refuses an ID token without a nonce; one with a nonce is held to the flow's
+	// whether or not this is set.
+	RequireNonce bool
 
 	// Log is what the sign-in's lines and the request log say about the person signing in, and what
 	// the service adds to them; see callback_endpoint_config.WithLog.
@@ -211,6 +223,32 @@ func (e *Endpoint[T]) Initialize(
 	db := sessionManager.Db
 	if db == nil {
 		return altshiftErrors.NewWithTrace(nil_error.New("session manager sql db"))
+	}
+
+	// "iat" and "nbf" are skipped, as id_token_endpoint skips them: the validator compares them with
+	// no leeway, so a clock here a moment behind the provider's would refuse a token minted a moment
+	// ago. "exp" bounds its life.
+	var claimsValidator *registered_claims_validator.Validator
+	if issuers := e.Issuers; len(issuers) > 0 {
+		if slices.Contains(issuers, "") {
+			return altshiftErrors.NewWithTrace(empty_error.New("issuer"))
+		}
+		if oauthConfig.ClientID == "" {
+			return altshiftErrors.NewWithTrace(empty_error.New("oauth config client id"))
+		}
+		claimsValidator = &registered_claims_validator.Validator{
+			Settings: map[string]setting.Setting{
+				"iss": setting.Required,
+				"aud": setting.Required,
+				"exp": setting.Required,
+				"iat": setting.Skip,
+				"nbf": setting.Skip,
+			},
+			Expected: &registered_claims_validator.ExpectedClaims{
+				IssuerComparer:   comparer.NewEqualComparer(slices.Clone(issuers)...),
+				AudienceComparer: comparer.NewEqualComparer(oauthConfig.ClientID),
+			},
+		}
 	}
 
 	e.Handler = func(request *http.Request, body []byte) (*muxResponse.Response, *response_error.ResponseError) {
@@ -486,6 +524,28 @@ func (e *Endpoint[T]) Initialize(
 			return nil, &response_error.ResponseError{
 				ServerError: altshiftErrors.NewWithTrace(nil_error.New("authenticated id token")),
 			}
+		}
+
+		if claimsValidator != nil {
+			parsedClaims, err := registered_claims.NewParsedClaims(authenticatedIdToken.Payload)
+			if err == nil {
+				err = claimsValidator.Validate(parsedClaims)
+			}
+			if err != nil {
+				return nil, &response_error.ResponseError{
+					ClientError: altshiftErrors.NewWithTrace(
+						fmt.Errorf("%w: id token claims: %w", altshiftErrors.ErrValidationError, err),
+					),
+					ProblemDetail: problem_detail.New(
+						http.StatusBadRequest,
+						problem_detail_config.WithDetail("Invalid id token."),
+					),
+				}
+			}
+		}
+
+		if responseError := e.checkNonce(authenticatedIdToken.Payload, oauthFlow.CodeVerifier); responseError != nil {
+			return nil, responseError
 		}
 
 		_, idTokenPayload, _, err := altshiftJws.Parse(idToken)
@@ -770,6 +830,44 @@ func restartSignIn(loginUrl *url.URL, redirectUrl string, clearedCallbackCookie 
 	}
 }
 
+// checkNonce holds the ID token's nonce to the one the flow's authorization request carried, which
+// is derived from its code verifier: an ID token with another was issued to another sign-in. One
+// without is refused where the endpoint requires one.
+func (e *Endpoint[T]) checkNonce(payload map[string]any, codeVerifier string) *response_error.ResponseError {
+	refusal := func(err error) *response_error.ResponseError {
+		return &response_error.ResponseError{
+			ClientError: err,
+			ProblemDetail: problem_detail.New(
+				http.StatusBadRequest,
+				problem_detail_config.WithDetail("The id token was not issued for this sign-in."),
+			),
+		}
+	}
+
+	value, present := payload["nonce"]
+	if !present {
+		if e.RequireNonce {
+			return refusal(altshiftErrors.NewWithTrace(fmt.Errorf("%w: the id token carries no nonce", altshiftErrors.ErrVerificationError)))
+		}
+		return nil
+	}
+
+	tokenNonce, ok := value.(string)
+	if !ok || tokenNonce == "" {
+		return refusal(altshiftErrors.NewWithTrace(fmt.Errorf("%w: the id token's nonce is not a string", altshiftErrors.ErrParseError)))
+	}
+
+	if codeVerifier == "" {
+		return &response_error.ResponseError{ServerError: altshiftErrors.NewWithTrace(empty_error.New("oauth flow code verifier"))}
+	}
+
+	if subtle.ConstantTimeCompare([]byte(tokenNonce), []byte(nonce.FromCodeVerifier(codeVerifier))) != 1 {
+		return refusal(altshiftErrors.NewWithTrace(fmt.Errorf("%w: the id token's nonce is not the flow's", altshiftErrors.ErrVerificationError)))
+	}
+
+	return nil
+}
+
 func New[T provider_claims.ProviderClaims](path string, options ...callback_endpoint_config.Option) (*Endpoint[T], error) {
 	if path == "" {
 		return nil, altshiftErrors.NewWithTrace(empty_error.New("path"))
@@ -804,6 +902,8 @@ func New[T provider_claims.ProviderClaims](path string, options ...callback_endp
 		RequireOrganization:                  config.RequireOrganization,
 		AllowedOrganizations:                 config.AllowedOrganizations,
 		RequireEmailDomainOwnerVerified:      config.RequireEmailDomainOwnerVerified,
+		Issuers:                              slices.Clone(config.Issuers),
+		RequireNonce:                         config.RequireNonce,
 		LoginPath:                            config.LoginPath,
 		Log:                                  config.Log,
 		popOauthFlow:                         config.PopOauthFlow,

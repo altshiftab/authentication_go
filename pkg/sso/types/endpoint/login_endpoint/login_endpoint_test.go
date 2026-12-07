@@ -14,7 +14,9 @@ import (
 	"time"
 
 	"github.com/altshiftab/authentication_go/pkg/database/types/oauth_flow"
+	"github.com/altshiftab/authentication_go/pkg/sso/nonce"
 	testing2 "github.com/altshiftab/authentication_go/pkg/sso/testing"
+	"github.com/altshiftab/authentication_go/pkg/sso/types/endpoint/login_endpoint/login_endpoint_config"
 	altshiftSqlTesting "github.com/altshiftab/utils_go/pkg/database/sql/testing"
 	"github.com/altshiftab/utils_go/pkg/errors/types/empty_error"
 	"github.com/altshiftab/utils_go/pkg/errors/types/nil_error"
@@ -215,10 +217,12 @@ func TestEndpoint(t *testing.T) {
 	}
 }
 
-func TestEndpointAuthorizationUrl(t *testing.T) {
-	t.Parallel()
+// signIn serves an endpoint of the options, its stand-ins fixed, and asks it to start a sign-in that
+// ends at the redirect. It is the endpoint's answer, not followed.
+func signIn(t *testing.T, redirect string, options ...login_endpoint_config.Option) (int, http.Header) {
+	t.Helper()
 
-	testEndpoint, err := New(defaultPath, defaultCallbackPath)
+	testEndpoint, err := New(defaultPath, defaultCallbackPath, options...)
 	if err != nil {
 		t.Fatalf("new endpoint: %v", err)
 	}
@@ -243,7 +247,7 @@ func TestEndpointAuthorizationUrl(t *testing.T) {
 	if err != nil {
 		t.Fatalf("url parse: %v", err)
 	}
-	requestUrl.RawQuery = url.Values{"redirect": {"https://" + testing2.Domain}}.Encode()
+	requestUrl.RawQuery = url.Values{"redirect": {redirect}}.Encode()
 
 	request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, requestUrl.String(), nil)
 	if err != nil {
@@ -261,16 +265,38 @@ func TestEndpointAuthorizationUrl(t *testing.T) {
 	if response == nil {
 		t.Fatalf("nil response")
 	}
-	t.Cleanup(func() { _ = response.Body.Close() })
+	_ = response.Body.Close()
 
-	authorizationUrl, err := url.Parse(response.Header.Get("Location"))
+	return response.StatusCode, response.Header
+}
+
+// authorizationQuery is the query of the authorization URL an endpoint of the options sends the
+// browser to.
+func authorizationQuery(t *testing.T, options ...login_endpoint_config.Option) url.Values {
+	t.Helper()
+
+	status, header := signIn(t, "https://"+testing2.Domain, options...)
+	if status != http.StatusFound {
+		t.Fatalf("status: got %d, want %d", status, http.StatusFound)
+	}
+
+	authorizationUrl, err := url.Parse(header.Get("Location"))
 	if err != nil {
 		t.Fatalf("location url parse: %v", err)
 	}
-	query := authorizationUrl.Query()
+
+	return authorizationUrl.Query()
+}
+
+func TestEndpointAuthorizationUrl(t *testing.T) {
+	t.Parallel()
+
+	defaultQuery := authorizationQuery(t)
+	nonceQuery := authorizationQuery(t, login_endpoint_config.WithNonce(true))
 
 	testCases := []struct {
 		name       string
+		query      url.Values
 		parameter  string
 		want       string
 		wantAbsent bool
@@ -291,11 +317,34 @@ func TestEndpointAuthorizationUrl(t *testing.T) {
 			parameter:  "claims",
 			wantAbsent: true,
 		},
+		{
+			// Google and Microsoft are asked for nothing they were not asked for before.
+			name:       "no nonce, unless asked for",
+			parameter:  "nonce",
+			wantAbsent: true,
+		},
+		{
+			name:      "the nonce, derived from the flow's code verifier",
+			query:     nonceQuery,
+			parameter: "nonce",
+			want:      nonce.FromCodeVerifier(defaultCodeVerifier),
+		},
+		{
+			name:      "the code challenge beside the nonce",
+			query:     nonceQuery,
+			parameter: "code_challenge",
+			want:      altshiftOauth2.S256ChallengeFromVerifier(defaultCodeVerifier),
+		},
 	}
 
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
+
+			query := testCase.query
+			if query == nil {
+				query = defaultQuery
+			}
 
 			if testCase.wantAbsent {
 				if query.Has(testCase.parameter) {
@@ -526,4 +575,50 @@ func TestEndpoint_RedirectScheme(t *testing.T) {
 			})
 		}
 	}
+}
+
+// A login serving one tenant under a domain it shares with other tenants sends the browser on only
+// to the tenant's own hosts.
+func TestEndpoint_AllowedRedirectHosts(t *testing.T) {
+	t.Parallel()
+
+	tenantHosts := []login_endpoint_config.Option{
+		login_endpoint_config.WithAllowedRedirectHosts("dd.acme."+testing2.Domain, "login.acme."+testing2.Domain),
+	}
+
+	testCases := []struct {
+		name       string
+		options    []login_endpoint_config.Option
+		redirect   string
+		wantStatus int
+	}{
+		{name: "a tenant host", options: tenantHosts, redirect: "https://dd.acme." + testing2.Domain + "/orders", wantStatus: http.StatusFound},
+		{name: "another tenant's host", options: tenantHosts, redirect: "https://dd.other." + testing2.Domain + "/orders", wantStatus: http.StatusBadRequest},
+		{name: "the domain itself", options: tenantHosts, redirect: "https://" + testing2.Domain, wantStatus: http.StatusBadRequest},
+		{name: "a host under a tenant host", options: tenantHosts, redirect: "https://x.dd.acme." + testing2.Domain, wantStatus: http.StatusBadRequest},
+		{name: "another site", options: tenantHosts, redirect: "https://example.org", wantStatus: http.StatusBadRequest},
+		{name: "without the hosts, any host of the domain", redirect: "https://dd.other." + testing2.Domain + "/orders", wantStatus: http.StatusFound},
+		{name: "without the hosts, no other site", redirect: "https://example.org", wantStatus: http.StatusBadRequest},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			if status, _ := signIn(t, testCase.redirect, testCase.options...); status != testCase.wantStatus {
+				t.Errorf("status: got %d, want %d", status, testCase.wantStatus)
+			}
+		})
+	}
+}
+
+func TestInitialize_AllowedRedirectHosts(t *testing.T) {
+	t.Parallel()
+
+	testEndpoint, err := New(defaultPath, defaultCallbackPath, login_endpoint_config.WithAllowedRedirectHosts("dd.acme."+testing2.Domain, ""))
+	if err != nil {
+		t.Fatalf("new endpoint: %v", err)
+	}
+
+	altshiftTestingCmp.CompareErr(t, testEndpoint.Initialize(testing2.Domain, oauthConfig, db), empty_error.New("allowed redirect host"))
 }

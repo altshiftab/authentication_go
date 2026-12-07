@@ -24,6 +24,7 @@ import (
 	"github.com/altshiftab/authentication_go/pkg/session/types/session_manager"
 	"github.com/altshiftab/authentication_go/pkg/session/types/session_manager/session_manager_config"
 	"github.com/altshiftab/authentication_go/pkg/sso/errors"
+	"github.com/altshiftab/authentication_go/pkg/sso/nonce"
 	"github.com/altshiftab/authentication_go/pkg/sso/types/provider_claims"
 	altshiftCryptoEcdsa "github.com/altshiftab/utils_go/pkg/crypto/ecdsa"
 	altshiftCryptoEddsa "github.com/altshiftab/utils_go/pkg/crypto/eddsa"
@@ -71,6 +72,22 @@ const (
 	OauthEmptyEmailAddressCode      = "empty_email_address"
 	OauthUnverifiedEmailDomainCode  = "unverified_email_domain"
 	OauthUnreadableEmailDomainCode  = "unreadable_email_domain"
+	// The ID token carries the nonce derived from the verifier the token request sent, as a
+	// provider asked for one writes it back.
+	OauthNonceCode = "nonce"
+	// The ID token carries the nonce of another sign-in.
+	OauthForeignNonceCode = "foreign_nonce"
+	// The ID token carries a nonce that is not a string.
+	OauthUnreadableNonceCode = "unreadable_nonce"
+	// The ID token expired a minute ago.
+	OauthExpiredIdTokenCode = "expired_id_token"
+
+	// ProviderIssuer is the "iss" of every ID token the provider issues, and ClientId its "aud" and
+	// the client id of the OAuth config SetUp returns.
+	ProviderIssuer = "aux"
+	ClientId       = "test-client"
+	// CodeVerifier is a flow's PKCE code verifier, which the provider derives a nonce from.
+	CodeVerifier = "test-code-verifier-0123456789-0123456789-0123456789"
 
 	JwksPath  = "/.well-known/jwks.json"
 	TokenPath = "/oauth/token" //nolint:gosec // G101: a path, not a credential.
@@ -274,8 +291,8 @@ func SetUp() (*session_manager.Manager, *authenticator.AuthenticatorWithKeyHandl
 						tokenString = "invalid-id-token"
 					} else {
 						tokenPayload := map[string]any{
-							"iss":      "aux",
-							"aud":      "test-client",
+							"iss":      ProviderIssuer,
+							"aud":      ClientId,
 							"iat":      time.Now().Add(-1 * time.Minute).Unix(),
 							"nbf":      time.Now().Add(-1 * time.Minute).Unix(),
 							"exp":      time.Now().Add(10 * time.Minute).Unix(),
@@ -310,6 +327,18 @@ func SetUp() (*session_manager.Manager, *authenticator.AuthenticatorWithKeyHandl
 						// consumer account case.
 						if inputCode == OauthOrganizationCode {
 							tokenPayload["organization"] = Organization
+						}
+						if inputCode == OauthNonceCode {
+							tokenPayload["nonce"] = nonce.FromCodeVerifier(values.Get("code_verifier"))
+						}
+						if inputCode == OauthForeignNonceCode {
+							tokenPayload["nonce"] = nonce.FromCodeVerifier("another sign-in's code verifier")
+						}
+						if inputCode == OauthUnreadableNonceCode {
+							tokenPayload["nonce"] = 42
+						}
+						if inputCode == OauthExpiredIdTokenCode {
+							tokenPayload["exp"] = time.Now().Add(-1 * time.Minute).Unix()
 						}
 
 						token := altshiftJwtToken.Token{
@@ -358,7 +387,7 @@ func SetUp() (*session_manager.Manager, *authenticator.AuthenticatorWithKeyHandl
 	}
 
 	oauthConfig := &altshiftOauth2Config.Config{
-		ClientID:     "test-client",
+		ClientID:     ClientId,
 		ClientSecret: "test-secret",
 		Endpoint: altshiftOauth2Endpoint.Endpoint{
 			TokenURL: auxUrl.JoinPath(TokenPath).String(),

@@ -21,11 +21,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"time"
 
 	"github.com/altshiftab/authentication_go/pkg/database"
 	"github.com/altshiftab/authentication_go/pkg/database/types/oauth_flow"
 	"github.com/altshiftab/authentication_go/pkg/redirect_scheme"
+	"github.com/altshiftab/authentication_go/pkg/sso/nonce"
 	"github.com/altshiftab/authentication_go/pkg/sso/types/endpoint/login_endpoint/login_endpoint_config"
 	altshiftDatabase "github.com/altshiftab/utils_go/pkg/database"
 	altshiftErrors "github.com/altshiftab/utils_go/pkg/errors"
@@ -44,6 +46,7 @@ import (
 	"github.com/altshiftab/utils_go/pkg/http/types/problem_detail/problem_detail_config"
 	altshiftNet "github.com/altshiftab/utils_go/pkg/net"
 	altshiftOauth2 "github.com/altshiftab/utils_go/pkg/oauth2"
+	"github.com/altshiftab/utils_go/pkg/oauth2/types/auth_code_option"
 	altshiftOauth2Config "github.com/altshiftab/utils_go/pkg/oauth2/types/config"
 	altshiftReflect "github.com/altshiftab/utils_go/pkg/reflect"
 )
@@ -78,6 +81,11 @@ type Endpoint struct {
 	CallbackCookieName string
 	CallbackPath       string
 	OauthFlowDuration  time.Duration
+	// Nonce has the authorization request carry a nonce derived from the flow's code verifier.
+	Nonce bool
+	// AllowedRedirectHosts, where set, are the only hosts the browser may be sent to once signed
+	// in, in place of every host of the domain the endpoint is initialized with.
+	AllowedRedirectHosts []string
 
 	makeState        func() (string, error)
 	makeCodeVerifier func() (string, error)
@@ -99,11 +107,21 @@ func (e *Endpoint) Initialize(domain string, oauthConfig *altshiftOauth2Config.C
 
 	allowLocalhost := altshiftNet.IsLocalhost(domain)
 
+	// The allower admits a URL whose host is of an allowed registered domain or is an allowed host,
+	// so the hosts replace the domain rather than join it.
+	allowedRedirects := url_allower_config.WithAllowedRegisteredDomains([]string{domain})
+	if len(e.AllowedRedirectHosts) > 0 {
+		if slices.Contains(e.AllowedRedirectHosts, "") {
+			return altshiftErrors.NewWithTrace(empty_error.New("allowed redirect host"))
+		}
+		allowedRedirects = url_allower_config.WithAllowedDomains(slices.Clone(e.AllowedRedirectHosts))
+	}
+
 	e.UrlParser = adapter.New(
 		url_allower.New(
 			query_extractor.New[*UrlInput](),
 			url_allower_config.WithAllowLocalhost(allowLocalhost),
-			url_allower_config.WithAllowedRegisteredDomains([]string{domain}),
+			allowedRedirects,
 		),
 	)
 
@@ -206,6 +224,9 @@ func (e *Endpoint) Initialize(domain string, oauthConfig *altshiftOauth2Config.C
 		// voluntary form, {"id_token":{"amr":null}}. The "amr" claim is turned on where the
 		// application is registered instead -- see the package comment.
 		authCodeOptions := altshiftOauth2.S256ChallengeOption(codeVerifier)
+		if e.Nonce {
+			authCodeOptions = append(authCodeOptions, auth_code_option.New("nonce", nonce.FromCodeVerifier(codeVerifier)))
+		}
 
 		callbackCookie := http.Cookie{
 			Name:     e.CallbackCookieName,
@@ -258,9 +279,11 @@ func New(path, callbackPath string, options ...login_endpoint_config.Option) (*E
 				},
 			},
 		},
-		CallbackCookieName: config.CallbackCookieName,
-		CallbackPath:       callbackPath,
-		OauthFlowDuration:  config.OauthFlowDuration,
+		CallbackCookieName:   config.CallbackCookieName,
+		CallbackPath:         callbackPath,
+		OauthFlowDuration:    config.OauthFlowDuration,
+		Nonce:                config.Nonce,
+		AllowedRedirectHosts: slices.Clone(config.AllowedRedirectHosts),
 
 		makeState:        makeState,
 		makeCodeVerifier: makeCodeVerifier,

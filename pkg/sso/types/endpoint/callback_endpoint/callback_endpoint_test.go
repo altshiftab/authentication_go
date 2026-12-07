@@ -17,6 +17,7 @@ import (
 	"github.com/altshiftab/authentication_go/pkg/sso/errors/oauth_error"
 	testing2 "github.com/altshiftab/authentication_go/pkg/sso/testing"
 	"github.com/altshiftab/authentication_go/pkg/sso/types/provider_claims"
+	"github.com/altshiftab/utils_go/pkg/errors/types/empty_error"
 	muxPkg "github.com/altshiftab/utils_go/pkg/http/mux"
 	muxTesting "github.com/altshiftab/utils_go/pkg/http/mux/testing"
 	"github.com/altshiftab/utils_go/pkg/http/types/problem_detail"
@@ -295,22 +296,38 @@ func runSignIn(t *testing.T, code string, args *muxTesting.Args, options ...call
 func runSignInAs[T provider_claims.ProviderClaims](t *testing.T, code string, args *muxTesting.Args, options ...callback_endpoint_config.Option) {
 	t.Helper()
 
+	runSignInWith[T](t, oauthConfig, testing2.CodeVerifier, code, args, options...)
+}
+
+// runSignInWith is runSignInAs as the client the config describes, through a flow of the code
+// verifier.
+func runSignInWith[T provider_claims.ProviderClaims](
+	t *testing.T,
+	clientConfig *altshiftOauth2Config.Config,
+	codeVerifier string,
+	code string,
+	args *muxTesting.Args,
+	options ...callback_endpoint_config.Option,
+) {
+	t.Helper()
+
 	testEndpoint, err := New[T](defaultPath, options...)
 	if err != nil {
 		t.Fatalf("new endpoint: %v", err)
 	}
 
-	if err := testEndpoint.Initialize(testOrigin, oauthConfig, idTokenAuthenticator, sessionManager); err != nil {
+	if err := testEndpoint.Initialize(testOrigin, clientConfig, idTokenAuthenticator, sessionManager); err != nil {
 		t.Fatalf("test endpoint initialize: %v", err)
 	}
 
 	testEndpoint.popOauthFlow = func(_ context.Context, _ string, _ *sql.DB) (*oauth_flow.Flow, error) {
 		expiresAt := time.Now().Add(time.Hour)
 		return &oauth_flow.Flow{
-			Id:          testing2.OauthFlowId,
-			RedirectUrl: testing2.RedirectUrl,
-			State:       testing2.State,
-			ExpiresAt:   &expiresAt,
+			Id:           testing2.OauthFlowId,
+			RedirectUrl:  testing2.RedirectUrl,
+			State:        testing2.State,
+			CodeVerifier: codeVerifier,
+			ExpiresAt:    &expiresAt,
 		}, nil
 	}
 
@@ -542,4 +559,212 @@ func TestEndpoint_AllowedOrganizations(t *testing.T) {
 			runSignIn(t, testCase.code, testCase.args, callback_endpoint_config.WithAllowedOrganizations(testCase.allowedOrganizations))
 		})
 	}
+}
+
+// TestEndpoint_Nonce covers holding an ID token to the nonce of the flow it was redeemed for, which
+// is derived from the flow's code verifier. A token with a nonce is held to it whether or not one is
+// required; one without is refused only where one is.
+func TestEndpoint_Nonce(t *testing.T) {
+	t.Parallel()
+
+	admitted := func() *muxTesting.Args {
+		return &muxTesting.Args{
+			ExpectedStatusCode: http.StatusSeeOther,
+			ExpectedHeaders:    [][2]string{{"Location", testing2.RedirectUrl}},
+		}
+	}
+	refused := func() *muxTesting.Args {
+		return &muxTesting.Args{
+			ExpectedStatusCode: http.StatusBadRequest,
+			ExpectedProblemDetail: &problem_detail.Detail{
+				Detail: "The id token was not issued for this sign-in.",
+			},
+		}
+	}
+
+	testCases := []struct {
+		name         string
+		code         string
+		required     bool
+		codeVerifier string
+		args         *muxTesting.Args
+	}{
+		{name: "the flow's", code: testing2.OauthNonceCode, required: true, args: admitted()},
+		{name: "the flow's, not required", code: testing2.OauthNonceCode, args: admitted()},
+		{name: "another sign-in's", code: testing2.OauthForeignNonceCode, required: true, args: refused()},
+		{name: "another sign-in's, not required", code: testing2.OauthForeignNonceCode, args: refused()},
+		{name: "not a string", code: testing2.OauthUnreadableNonceCode, args: refused()},
+		{name: "none", code: testing2.OauthCode, required: true, args: refused()},
+		{name: "none, not required", code: testing2.OauthCode, args: admitted()},
+		{
+			name:         "a flow of no code verifier",
+			code:         testing2.OauthNonceCode,
+			codeVerifier: "none",
+			args: &muxTesting.Args{
+				ExpectedStatusCode:    http.StatusInternalServerError,
+				ExpectedProblemDetail: &problem_detail.Detail{},
+			},
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			codeVerifier := testing2.CodeVerifier
+			if testCase.codeVerifier == "none" {
+				codeVerifier = ""
+			}
+
+			runSignInWith[*testing2.ProviderClaims](
+				t,
+				oauthConfig,
+				codeVerifier,
+				testCase.code,
+				testCase.args,
+				callback_endpoint_config.WithRequireNonce(testCase.required),
+			)
+		})
+	}
+}
+
+// TestEndpoint_Issuers covers holding an ID token to the issuers given, to the client id as its
+// audience and to its expiry. Without issuers none of them is checked, as before.
+func TestEndpoint_Issuers(t *testing.T) {
+	t.Parallel()
+
+	admitted := func() *muxTesting.Args {
+		return &muxTesting.Args{
+			ExpectedStatusCode: http.StatusSeeOther,
+			ExpectedHeaders:    [][2]string{{"Location", testing2.RedirectUrl}},
+		}
+	}
+	refused := func() *muxTesting.Args {
+		return &muxTesting.Args{
+			ExpectedStatusCode: http.StatusBadRequest,
+			ExpectedProblemDetail: &problem_detail.Detail{
+				Detail: "Invalid id token.",
+			},
+		}
+	}
+
+	otherClientConfig := clientConfigOf(t, "other-client")
+
+	testCases := []struct {
+		name         string
+		code         string
+		issuers      []string
+		clientConfig *altshiftOauth2Config.Config
+		args         *muxTesting.Args
+	}{
+		{name: "the provider's", code: testing2.OauthCode, issuers: []string{testing2.ProviderIssuer}, args: admitted()},
+		{
+			name:    "one of several",
+			code:    testing2.OauthCode,
+			issuers: []string{"https://login.example.org", testing2.ProviderIssuer},
+			args:    admitted(),
+		},
+		{name: "another issuer", code: testing2.OauthCode, issuers: []string{"https://login.example.org"}, args: refused()},
+		{
+			name:         "another client's token",
+			code:         testing2.OauthCode,
+			issuers:      []string{testing2.ProviderIssuer},
+			clientConfig: otherClientConfig,
+			args:         refused(),
+		},
+		{name: "expired", code: testing2.OauthExpiredIdTokenCode, issuers: []string{testing2.ProviderIssuer}, args: refused()},
+		{name: "expired, no issuers", code: testing2.OauthExpiredIdTokenCode, args: admitted()},
+		{name: "another client's token, no issuers", code: testing2.OauthCode, clientConfig: otherClientConfig, args: admitted()},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			clientConfig := testCase.clientConfig
+			if clientConfig == nil {
+				clientConfig = oauthConfig
+			}
+
+			var options []callback_endpoint_config.Option
+			if testCase.issuers != nil {
+				options = append(options, callback_endpoint_config.WithIssuers(testCase.issuers...))
+			}
+
+			runSignInWith[*testing2.ProviderClaims](t, clientConfig, testing2.CodeVerifier, testCase.code, testCase.args, options...)
+		})
+	}
+}
+
+// TestEndpoint_InitializeIssuers covers refusing, when the endpoint is made ready, issuers it could
+// not hold a token to: an empty one, and a client of no id to hold the audience to.
+func TestEndpoint_InitializeIssuers(t *testing.T) {
+	t.Parallel()
+
+	noClientIdConfig := clientConfigOf(t, "")
+
+	testCases := []struct {
+		name         string
+		issuers      []string
+		clientConfig *altshiftOauth2Config.Config
+		// wantEmpty is the field of the empty error expected, and none for no error.
+		wantEmpty string
+	}{
+		{name: "an issuer", issuers: []string{testing2.ProviderIssuer}},
+		{name: "an empty issuer", issuers: []string{testing2.ProviderIssuer, ""}, wantEmpty: "issuer"},
+		{
+			name:         "a client of no id",
+			issuers:      []string{testing2.ProviderIssuer},
+			clientConfig: noClientIdConfig,
+			wantEmpty:    "oauth config client id",
+		},
+		{name: "a client of no id, no issuers", clientConfig: noClientIdConfig},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			clientConfig := testCase.clientConfig
+			if clientConfig == nil {
+				clientConfig = oauthConfig
+			}
+
+			var options []callback_endpoint_config.Option
+			if testCase.issuers != nil {
+				options = append(options, callback_endpoint_config.WithIssuers(testCase.issuers...))
+			}
+
+			testEndpoint, err := New[*testing2.ProviderClaims](defaultPath, options...)
+			if err != nil {
+				t.Fatalf("new endpoint: %v", err)
+			}
+
+			err = testEndpoint.Initialize(testOrigin, clientConfig, idTokenAuthenticator, sessionManager)
+			if testCase.wantEmpty == "" {
+				if err != nil {
+					t.Errorf("initialize: %v", err)
+				}
+				return
+			}
+			emptyError, ok := errors.AsType[*empty_error.Error](err)
+			if !ok || emptyError.Field != testCase.wantEmpty {
+				t.Errorf("initialize: got %v, want empty %s", err, testCase.wantEmpty)
+			}
+		})
+	}
+}
+
+// clientConfigOf is the OAuth config SetUp returned, for the client of the id.
+func clientConfigOf(t *testing.T, clientId string) *altshiftOauth2Config.Config {
+	t.Helper()
+
+	if oauthConfig == nil {
+		t.Fatal("oauth config: nil")
+	}
+
+	clientConfig := *oauthConfig
+	clientConfig.ClientID = clientId
+
+	return &clientConfig
 }

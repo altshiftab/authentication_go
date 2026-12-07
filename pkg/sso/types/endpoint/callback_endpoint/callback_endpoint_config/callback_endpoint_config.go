@@ -71,6 +71,14 @@ type Config struct {
 	// email_verified is required regardless.
 	RequireEmailDomainOwnerVerified bool
 
+	// Issuers are the values the provider writes in an ID token's "iss". Given them, the endpoint
+	// holds every ID token to them, to the client id in "aud" and to its "exp" itself, whatever the
+	// authenticator it is given checks; see WithIssuers.
+	Issuers []string
+	// RequireNonce refuses an ID token that carries no nonce. One that carries a nonce is held to
+	// the flow's whether or not this is set.
+	RequireNonce bool
+
 	// Log is what the endpoint's audit lines say about the person they concern, and what the
 	// service adds to them; see log_options. Empty by default: an id, and no address at all.
 	Log *log_options.Config
@@ -163,5 +171,29 @@ func WithStrongAuthenticationMethodReferences(strongAuthenticationMethodReferenc
 func WithLog(options ...log_options.Option) Option {
 	return func(config *Config) {
 		config.Log = log_options.New(options...)
+	}
+}
+
+// WithIssuers has the endpoint hold every ID token to the issuers, to its client id as audience and
+// to its expiry itself, as id_token_endpoint does, rather than trust the authenticator it is given to
+// have been configured to. An authenticator with no claims validator checks the signature alone, and
+// an ID token is signed alike for every client of the provider.
+//
+// Unset, the endpoint checks none of them, as before it could. A token redeemed from the provider's
+// token endpoint with this client's code and verifier is this client's in any case; the checks are
+// the second layer, for a provider that issues ID tokens to many clients of one operator, as a
+// central login does to every tenant's.
+func WithIssuers(issuers ...string) Option {
+	return func(config *Config) {
+		config.Issuers = issuers
+	}
+}
+
+// WithRequireNonce refuses an ID token without a nonce, for a provider asked for one with
+// login_endpoint_config.WithNonce. A provider that does not write one back -- Google and Microsoft
+// do, but only when asked -- is refused under it.
+func WithRequireNonce(requireNonce bool) Option {
+	return func(config *Config) {
+		config.RequireNonce = requireNonce
 	}
 }

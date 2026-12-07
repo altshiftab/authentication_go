@@ -3,6 +3,7 @@ package provider_claims
 import (
 	"encoding/json/v2"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -220,6 +221,11 @@ func TestOrganizationIdentifier(t *testing.T) {
 			name:   "microsoft personal account, upper case",
 			claims: &MicrosoftClaims{Tid: strings.ToUpper(ConsumerTenantIdentifier)},
 		},
+		{
+			// The standard claims name no organization at all.
+			name:   "openid provider",
+			claims: &OidcClaims{Sub: "account-id", Email: "test@example.com", EmailVerified: true},
+		},
 	}
 
 	for _, testCase := range testCases {
@@ -299,3 +305,100 @@ func TestMicrosoftClaimsEmailDomainOwnerVerified(t *testing.T) {
 
 // Microsoft's claims say whether the domain is verified; the interface is how the callback asks.
 var _ EmailDomainOwnerVerifier = (*MicrosoftClaims)(nil)
+
+// TestOidcClaims covers reading an ID token's payload as OidcClaims, as a login signing in through
+// another authentication_go service does: the address only where it is stated verified, the
+// authentication as stated, and no organization.
+func TestOidcClaims(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name            string
+		payload         string
+		wantAddress     string
+		wantForbidden   bool
+		wantSubject     string
+		wantMethods     []string
+		wantClass       string
+		wantAuthTime    int64
+		wantStrongLogin bool
+	}{
+		{
+			name:            "verified, with the authentication stated",
+			payload:         `{"iss":"https://login.example.com","sub":"account-id","email":"test@example.com","email_verified":true,"amr":["ext","mfa"],"acr":"urn:example:mfa","auth_time":1786868673}`,
+			wantAddress:     "test@example.com",
+			wantSubject:     "account-id",
+			wantMethods:     []string{"ext", "mfa"},
+			wantClass:       "urn:example:mfa",
+			wantAuthTime:    1786868673,
+			wantStrongLogin: true,
+		},
+		{
+			name:        "verified, the authentication not stated",
+			payload:     `{"sub":"account-id","email":"test@example.com","email_verified":true}`,
+			wantAddress: "test@example.com",
+			wantSubject: "account-id",
+		},
+		{
+			name:          "not verified",
+			payload:       `{"sub":"account-id","email":"test@example.com","email_verified":false}`,
+			wantForbidden: true,
+			wantSubject:   "account-id",
+		},
+		{
+			name:          "verification not stated",
+			payload:       `{"sub":"account-id","email":"test@example.com"}`,
+			wantForbidden: true,
+			wantSubject:   "account-id",
+		},
+		{
+			name:          "no address",
+			payload:       `{"sub":"account-id","email_verified":true}`,
+			wantForbidden: true,
+			wantSubject:   "account-id",
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			var claims OidcClaims
+			if err := json.Unmarshal([]byte(testCase.payload), &claims); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+
+			address, err := claims.VerifiedEmailAddress()
+			if testCase.wantForbidden {
+				if !errors.Is(err, ssoErrors.ErrForbiddenUser) {
+					t.Errorf("verified email address: got %q, %v, want a forbidden user error", address, err)
+				}
+			} else if err != nil || address != testCase.wantAddress {
+				t.Errorf("verified email address: got %q, %v, want %q", address, err, testCase.wantAddress)
+			}
+
+			if got := claims.Subject(); got != testCase.wantSubject {
+				t.Errorf("subject: got %q, want %q", got, testCase.wantSubject)
+			}
+			if got := claims.OrganizationIdentifier(); got != "" {
+				t.Errorf("organization identifier: got %q, want none", got)
+			}
+
+			authenticationContext := claims.AuthenticationContext()
+			if authenticationContext == nil {
+				t.Fatal("authentication context: got nil")
+			}
+			if !slices.Equal(authenticationContext.MethodReferences, testCase.wantMethods) ||
+				authenticationContext.ContextClass != testCase.wantClass ||
+				authenticationContext.AuthenticatedAt != testCase.wantAuthTime {
+				t.Errorf(
+					"authentication context: got %+v, want %q, %q and %d",
+					authenticationContext, testCase.wantMethods, testCase.wantClass, testCase.wantAuthTime,
+				)
+			}
+			if got := authenticationContext.StrongAuthentication(); got != testCase.wantStrongLogin {
+				t.Errorf("strong authentication: got %v, want %v", got, testCase.wantStrongLogin)
+			}
+		})
+	}
+}
