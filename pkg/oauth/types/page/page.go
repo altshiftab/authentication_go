@@ -30,15 +30,18 @@ var consentTemplate = template.Must(template.New("consent").Parse(`<!DOCTYPE htm
 </head>
 <body>
 <main>
-<h1>Allow {{.ClientName}} to use {{.ResourceName}}?</h1>
+{{if .Identity}}<h1>Sign in to {{.ClientName}} as {{.Identity.EmailAddress}}?</h1>
+<p>{{.ClientName}} is asking who you are: your account{{if .Identity.SharesEmailAddress}} and its email address{{end}}, and when and how you signed in. It cannot act for you, and gets nothing else of your account.</p>
+{{else}}<h1>Allow {{.ClientName}} to use {{.ResourceName}}?</h1>
 <p>{{.ClientName}} is asking to act for you on {{.ResourceName}}. It gets nothing else of your account.</p>
-<dl>
+{{end}}<dl>
 {{if .SelfRegistered}}<dt>Application</dt><dd>{{.ClientName}}, as it calls itself: it registered here on its own, and nothing vouches for the name</dd>
 {{else}}<dt>Application</dt><dd>{{.ClientName}} ({{.ClientId}})</dd>
 {{end}}
 <dt>Sent back to</dt><dd>{{.RedirectHost}}</dd>
-<dt>Access</dt><dd>{{.ResourceName}} ({{.ResourceUrl}}), {{.Scope}}</dd>
-</dl>
+{{if .Identity}}<dt>Told</dt><dd>who you are, {{.Scope}}</dd>
+{{else}}<dt>Access</dt><dd>{{.ResourceName}} ({{.ResourceUrl}}), {{.Scope}}</dd>
+{{end}}</dl>
 {{if .Loopback}}<p class="warning">The answer goes to an application on this computer. Allow it only if you started it.</p>{{end}}
 {{if .AppScheme}}<p class="warning">The answer goes to an app on this device. Allow it only if you started it.</p>{{end}}
 <form method="post" action="{{.DecisionPath}}">
@@ -80,6 +83,17 @@ type Consent struct {
 	Scope          string
 	RequestId      string
 	DecisionPath   string
+	// Identity is an identity request's, asking who the user is rather than access to a resource;
+	// nil for a request for a resource, whose ResourceName and ResourceUrl are then shown.
+	Identity *IdentityConsent
+}
+
+// IdentityConsent is what the consent page shows of an identity request.
+type IdentityConsent struct {
+	// EmailAddress is the account's, which the user is asked to sign in to the client as.
+	EmailAddress string
+	// SharesEmailAddress is a request the ID token of which states the address.
+	SharesEmailAddress bool
 }
 
 // RenderConsent is the consent page, with the headers it is served with: a form allowed to go to

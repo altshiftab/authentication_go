@@ -24,7 +24,6 @@ import (
 	"slices"
 	"time"
 
-	"github.com/altshiftab/authentication_go/pkg/database"
 	"github.com/altshiftab/authentication_go/pkg/database/types/oauth_flow"
 	"github.com/altshiftab/authentication_go/pkg/redirect_scheme"
 	"github.com/altshiftab/authentication_go/pkg/sso/nonce"
@@ -103,6 +102,10 @@ func (e *Endpoint) Initialize(domain string, oauthConfig *altshiftOauth2Config.C
 
 	if db == nil {
 		return altshiftErrors.NewWithTrace(nil_error.New("sql db"))
+	}
+
+	if e.insertOauthFlow == nil {
+		return altshiftErrors.NewWithTrace(nil_error.New("insert oauth flow"))
 	}
 
 	allowLocalhost := altshiftNet.IsLocalhost(domain)
@@ -287,6 +290,6 @@ func New(path, callbackPath string, options ...login_endpoint_config.Option) (*E
 
 		makeState:        makeState,
 		makeCodeVerifier: makeCodeVerifier,
-		insertOauthFlow:  database.InsertOauthFlow,
+		insertOauthFlow:  config.InsertOauthFlow,
 	}, nil
 }

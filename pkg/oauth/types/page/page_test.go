@@ -67,6 +67,64 @@ func TestRenderConsent(t *testing.T) {
 	}
 }
 
+func TestRenderConsent_Identity(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name       string
+		identity   *IdentityConsent
+		scope      string
+		wantShown  []string
+		wantAbsent []string
+	}{
+		{
+			name:       "with the address",
+			identity:   &IdentityConsent{EmailAddress: "member@example.com", SharesEmailAddress: true},
+			scope:      "openid email",
+			wantShown:  []string{"Sign in to Acme login as member@example.com?", "your account and its email address", "who you are, openid email"},
+			wantAbsent: []string{"to use", "Access"},
+		},
+		{
+			name:       "without the address",
+			identity:   &IdentityConsent{EmailAddress: "member@example.com"},
+			scope:      "openid",
+			wantShown:  []string{"Sign in to Acme login as member@example.com?", "who you are: your account, and when"},
+			wantAbsent: []string{"its email address", "Access"},
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			body, _, err := RenderConsent(&Consent{
+				ClientName:   "Acme login",
+				ClientId:     "https://login.acme.example.com",
+				RedirectUri:  "https://login.acme.example.com/api/oidc/callback",
+				Scope:        testCase.scope,
+				RequestId:    "a-request",
+				DecisionPath: "/oauth/authorize/decision",
+				Identity:     testCase.identity,
+			})
+			if err != nil {
+				t.Fatalf("%s: %v", testCase.name, err)
+			}
+
+			page := string(body)
+			for _, want := range testCase.wantShown {
+				if !strings.Contains(page, want) {
+					t.Errorf("%s: the page lacks %q: %s", testCase.name, want, page)
+				}
+			}
+			for _, absent := range testCase.wantAbsent {
+				if strings.Contains(page, absent) {
+					t.Errorf("%s: the page has %q: %s", testCase.name, absent, page)
+				}
+			}
+		})
+	}
+}
+
 func TestRenderMessage(t *testing.T) {
 	t.Parallel()
 

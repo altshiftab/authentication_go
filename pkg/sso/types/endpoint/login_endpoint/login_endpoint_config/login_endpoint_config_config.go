@@ -1,14 +1,19 @@
 package login_endpoint_config
 
 import (
+	"context"
+	"database/sql"
 	"time"
 
+	"github.com/altshiftab/authentication_go/pkg/database"
+	"github.com/altshiftab/authentication_go/pkg/database/types/oauth_flow"
 	"github.com/altshiftab/authentication_go/pkg/sso/types/endpoint/callback_endpoint/callback_endpoint_config"
 )
 
 var (
 	DefaultCallbackCookieName = callback_endpoint_config.DefaultCallbackCookieName
 	DefaultOauthFlowDuration  = 8 * time.Minute
+	DefaultInsertOauthFlow    = database.InsertOauthFlow
 )
 
 type Config struct {
@@ -16,6 +21,7 @@ type Config struct {
 	OauthFlowDuration    time.Duration
 	Nonce                bool
 	AllowedRedirectHosts []string
+	InsertOauthFlow      func(ctx context.Context, state string, codeVerifier string, redirectUrl string, expirationDuration time.Duration, database *sql.DB) (*oauth_flow.Flow, error)
 }
 
 type Option func(*Config)
@@ -24,6 +30,7 @@ func New(options ...Option) *Config {
 	config := &Config{
 		CallbackCookieName: DefaultCallbackCookieName,
 		OauthFlowDuration:  DefaultOauthFlowDuration,
+		InsertOauthFlow:    DefaultInsertOauthFlow,
 	}
 	for _, option := range options {
 		option(config)
@@ -60,5 +67,14 @@ func WithNonce(nonce bool) Option {
 func WithAllowedRedirectHosts(hosts ...string) Option {
 	return func(config *Config) {
 		config.AllowedRedirectHosts = hosts
+	}
+}
+
+// WithInsertOauthFlow keeps a sign-in's flow -- its state, code verifier and where the browser goes
+// after -- where the callback's callback_endpoint_config.WithPopOauthFlow finds it, in place of the
+// oauth_flow table.
+func WithInsertOauthFlow(insertOauthFlow func(ctx context.Context, state string, codeVerifier string, redirectUrl string, expirationDuration time.Duration, database *sql.DB) (*oauth_flow.Flow, error)) Option {
+	return func(config *Config) {
+		config.InsertOauthFlow = insertOauthFlow
 	}
 }

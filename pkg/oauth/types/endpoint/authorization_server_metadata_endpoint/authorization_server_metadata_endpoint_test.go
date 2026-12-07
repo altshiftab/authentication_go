@@ -49,7 +49,23 @@ func TestEndpoint(t *testing.T) {
 		t.Fatalf("initialize without registration: %v", err)
 	}
 	response, responseError = without.Handler(httptest.NewRequestWithContext(t.Context(), "GET", DefaultPath, nil), nil)
-	if responseError != nil || response == nil || strings.Contains(string(response.Body), "registration_endpoint") {
-		t.Errorf("metadata without registration: %+v %+v", response, responseError)
+	if responseError != nil || response == nil || strings.Contains(string(response.Body), "registration_endpoint") ||
+		strings.Contains(string(response.Body), "jwks_uri") {
+		t.Errorf("metadata without registration or ID tokens: %+v %+v", response, responseError)
+	}
+
+	// A server that issues ID tokens names where their keys are.
+	withKeys := New()
+	withKeys.JwksPath = "/oauth/jwks"
+	if err := withKeys.Initialize("https://i", "/a", "/t", "/r", "", nil); err != nil {
+		t.Fatalf("initialize with keys: %v", err)
+	}
+	response, responseError = withKeys.Handler(httptest.NewRequestWithContext(t.Context(), "GET", DefaultPath, nil), nil)
+	if responseError != nil || response == nil {
+		t.Fatalf("handler with keys: %+v", responseError)
+	}
+	var withKeysMetadata Metadata
+	if err := json.Unmarshal(response.Body, &withKeysMetadata); err != nil || withKeysMetadata.JwksUri != "https://i/oauth/jwks" {
+		t.Errorf("metadata with keys: %+v, %v", withKeysMetadata, err)
 	}
 }

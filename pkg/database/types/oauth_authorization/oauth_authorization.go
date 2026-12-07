@@ -11,6 +11,11 @@ import (
 
 // OauthAuthorizationRequest is an authorization request between the consent page and the user's
 // answer to it, minutes long.
+//
+// An identity request -- one answered with an ID token -- has no resource, its resource empty, and
+// what its ID token is to state in the four columns from nonce on, which a request for a resource
+// leaves null. Only a store made to keep identities writes or reads them (see
+// postgres_store_config.WithIdentity); the columns are there whether or not it is.
 type OauthAuthorizationRequest struct {
 	Id            string           `postgres:"id,primarykey,type:uuid,default:gen_random_uuid()"`
 	Account       *account.Account `postgres:"account,ondelete:CASCADE"`
@@ -22,9 +27,15 @@ type OauthAuthorizationRequest struct {
 	Resource      string           `postgres:"resource"`
 	Scope         string           `postgres:"scope"`
 	ExpiresAt     *time.Time       `postgres:"expires_at"`
+
+	Nonce            string     `postgres:"nonce,nullable"`
+	EmailAddress     string     `postgres:"email_address,nullable"`
+	MethodReferences []string   `postgres:"method_references,nullable"`
+	AuthenticatedAt  *time.Time `postgres:"authenticated_at,nullable"`
 }
 
-// OauthAuthorizationCode is an authorization code until it is redeemed, a minute at most.
+// OauthAuthorizationCode is an authorization code until it is redeemed, a minute at most. A code of
+// an identity request is as its request is: see OauthAuthorizationRequest.
 type OauthAuthorizationCode struct {
 	CodeHash      []byte           `postgres:"code_hash,primarykey"`
 	Account       *account.Account `postgres:"account,ondelete:CASCADE"`
@@ -34,6 +45,11 @@ type OauthAuthorizationCode struct {
 	Resource      string           `postgres:"resource"`
 	Scope         string           `postgres:"scope"`
 	ExpiresAt     *time.Time       `postgres:"expires_at"`
+
+	Nonce            string     `postgres:"nonce,nullable"`
+	EmailAddress     string     `postgres:"email_address,nullable"`
+	MethodReferences []string   `postgres:"method_references,nullable"`
+	AuthenticatedAt  *time.Time `postgres:"authenticated_at,nullable"`
 }
 
 // OauthGrant is a client's standing access to one resource on an account's behalf.

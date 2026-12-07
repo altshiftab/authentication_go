@@ -28,6 +28,11 @@ type Client struct {
 	// never has it; the authorize endpoint asks the user of a self-registered client whatever it
 	// says.
 	SkipConsent bool
+	// Identity is a client that may make identity requests -- scope openid -- and be told who the
+	// user is in an ID token: a login of the operator's own. Like SkipConsent, it is for a client
+	// registered beforehand in code alone, and no client that registered itself or is known by its
+	// metadata document has it.
+	Identity bool
 }
 
 // AllowsRedirectUri says whether the client may be sent back to the URI.

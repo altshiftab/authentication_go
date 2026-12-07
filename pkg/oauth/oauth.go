@@ -1,12 +1,20 @@
 // Package oauth is an OAuth 2.1 authorization server for the resources of the apps a sign-in
 // service fronts -- an app's MCP server, say -- beside the service's own sessions rather than in
-// place of them.
+// place of them; and, for the logins of the service's operator, an OpenID provider.
 //
-// Its tokens are for those resources alone. An access token names one resource as its audience
-// and is signed with a key of its own, not the session key, so no service that accepts the
-// sign-in service's sessions accepts one; and the flow that issues one never issues a session.
+// Its access tokens are for those resources alone. An access token names one resource as its
+// audience and is signed with a key of its own, not the session key, so no service that accepts
+// the sign-in service's sessions accepts one; and the flow that issues one never issues a session.
 // The user is identified by the session they already have, through the sign-in the service
 // already offers.
+//
+// An identity request -- scope openid, and no resource -- is answered with an ID token instead,
+// for a client registered for it (client.Client.Identity): a login of the operator's own that
+// signs its users in through this one, as a tenant's login does through the central one. The token
+// is signed with a key of its own again, and names the account, its address and how the session
+// was signed in, from what the session manager recorded of the sign-in (see IdentityStore). It is
+// a token for the client to sign someone in with, not a session: nothing accepts it but the
+// client, its audience.
 package oauth
 
 import (
@@ -65,6 +73,43 @@ func (r *Resource) AllowsScopes(scopes []string) bool {
 	return true
 }
 
+// The scopes of an identity request.
+const (
+	// ScopeOpenId makes a request an identity request, answered with an ID token.
+	ScopeOpenId = "openid"
+	// ScopeEmail has the ID token state the account's email address.
+	ScopeEmail = "email"
+)
+
+// Identity is what an ID token states of a sign-in, carried by an identity request and its code
+// from the authorization endpoint to the token endpoint. It is the zero value for a request for a
+// resource.
+type Identity struct {
+	// Nonce is the client's, which the ID token carries back.
+	Nonce string
+	// EmailAddress is the account's.
+	EmailAddress string
+	// MethodReferences are the methods the session's sign-in was made by, as "amr" names them.
+	MethodReferences []string
+	// AuthenticatedAt is when the session's sign-in was made.
+	AuthenticatedAt time.Time
+}
+
+// IsZero says whether there is nothing of an identity: a request for a resource.
+func (i *Identity) IsZero() bool {
+	return i == nil || (i.Nonce == "" && i.EmailAddress == "" && len(i.MethodReferences) == 0 && i.AuthenticatedAt.IsZero())
+}
+
+// Clone is a copy that shares nothing with the identity.
+func (i *Identity) Clone() *Identity {
+	if i == nil {
+		return nil
+	}
+	clone := *i
+	clone.MethodReferences = slices.Clone(i.MethodReferences)
+	return &clone
+}
+
 // AuthorizationRequest is an authorization request held between the consent page and the user's
 // answer to it.
 type AuthorizationRequest struct {
@@ -75,9 +120,13 @@ type AuthorizationRequest struct {
 	RedirectUri   string
 	State         string
 	CodeChallenge string
-	Resource      string
-	Scope         string
-	ExpiresAt     time.Time
+	// Resource is the resource asked for; empty for an identity request.
+	Resource  string
+	Scope     string
+	ExpiresAt time.Time
+	// Identity is what an identity request's ID token is to state; nil for a request for a
+	// resource.
+	Identity *Identity
 }
 
 // CodeLifetime is how long an authorization code is good for: the client redeems it as it arrives.
@@ -90,9 +139,13 @@ type AuthorizationCode struct {
 	ClientId      string
 	RedirectUri   string
 	CodeChallenge string
-	Resource      string
-	Scope         string
-	ExpiresAt     time.Time
+	// Resource is the resource the code is for; empty for an identity request's.
+	Resource  string
+	Scope     string
+	ExpiresAt time.Time
+	// Identity is what the ID token the code is redeemed for states; nil for a code for a
+	// resource.
+	Identity *Identity
 }
 
 // Grant is a client's standing access to one resource on an account's behalf, which its refresh
@@ -120,6 +173,32 @@ var (
 	// ErrAccountInactive is a refresh token of an account that is locked or no longer exists.
 	ErrAccountInactive = errors.New("account inactive")
 )
+
+// ErrIdentityNotKept is a store asked to keep an identity request, or for a sign-in's
+// authentication, where it was not made to: its schema may not have the columns for them.
+var ErrIdentityNotKept = errors.New("the store keeps no identities")
+
+// Authentication is a session's sign-in as an identity store knows it: what an ID token for the
+// session's holder states.
+type Authentication struct {
+	// EmailAddress is the account's address when the sign-in was made, and AccountEmailAddress
+	// the account's address now: an account whose address has changed since is not one the
+	// sign-in vouches for.
+	EmailAddress        string
+	AccountEmailAddress string
+	// MethodReferences are the methods the sign-in was made by, as "amr" names them.
+	MethodReferences []string
+	// AuthenticatedAt is when it was made.
+	AuthenticatedAt time.Time
+}
+
+// IdentityStore is what the authorization server reads an identity from.
+type IdentityStore interface {
+	// ActiveAuthentication is the account's authentication by its id, with what was recorded of the
+	// sign-in, where it is neither ended nor expired and the account is not locked; ErrNotFound
+	// otherwise. One recorded without the details has an empty address and no methods.
+	ActiveAuthentication(ctx context.Context, accountId string, authenticationId string) (*Authentication, error)
+}
 
 // GrantCheck is what a grant must pass to be renewed. It is asked while the refresh token is held,
 // and a database store holds a connection then, so a check must not call the store: that would take
@@ -208,6 +287,7 @@ func IssueAuthorizationCode(ctx context.Context, store Store, request *Authoriza
 		Resource:      request.Resource,
 		Scope:         request.Scope,
 		ExpiresAt:     now.Add(CodeLifetime),
+		Identity:      request.Identity.Clone(),
 	}); err != nil {
 		return "", altshiftErrors.New(fmt.Errorf("store insert authorization code: %w", err), request.ClientId)
 	}

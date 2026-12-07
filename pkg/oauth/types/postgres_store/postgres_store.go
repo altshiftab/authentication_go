@@ -1,5 +1,10 @@
 // Package postgres_store keeps what the OAuth authorization server hands out in the tables of
 // database/types/oauth_authorization, alongside the service's accounts.
+//
+// Made with postgres_store_config.WithIdentity, it keeps identity requests and their codes too, and
+// is the identity store the authorize endpoint reads a session's sign-in from. Without it, it reads
+// and writes only the columns it did before identities were kept, so that a schema without theirs
+// keeps working.
 package postgres_store
 
 import (
@@ -10,6 +15,8 @@ import (
 	"time"
 
 	"github.com/altshiftab/authentication_go/pkg/oauth"
+	"github.com/altshiftab/authentication_go/pkg/oauth/types/postgres_store/postgres_store_config"
+	"github.com/altshiftab/utils_go/pkg/database/sql/postgres"
 	altshiftErrors "github.com/altshiftab/utils_go/pkg/errors"
 	"github.com/altshiftab/utils_go/pkg/errors/types/empty_error"
 	"github.com/altshiftab/utils_go/pkg/errors/types/nil_error"
@@ -24,6 +31,16 @@ const (
 	insertCodeQuery         = `INSERT INTO oauth_authorization_code (code_hash, account, client_id, redirect_uri, code_challenge, resource, scope, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8);`
 	popCodeQuery            = `DELETE FROM oauth_authorization_code WHERE code_hash = $1 RETURNING account, client_id, redirect_uri, code_challenge, resource, scope, expires_at;`
 
+	// The queries of a store that keeps identities, with the four columns of an identity request.
+	insertRequestWithIdentityQuery = `INSERT INTO oauth_authorization_request (account, client_id, client_name, redirect_uri, state, code_challenge, resource, scope, expires_at, nonce, email_address, method_references, authenticated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULLIF($10, ''), NULLIF($11, ''), $12, $13) RETURNING id;`
+	popRequestWithIdentityQuery    = `DELETE FROM oauth_authorization_request WHERE id = $1 RETURNING account, client_id, client_name, redirect_uri, state, code_challenge, resource, scope, expires_at, COALESCE(nonce, ''), COALESCE(email_address, ''), method_references, authenticated_at;`
+	insertCodeWithIdentityQuery    = `INSERT INTO oauth_authorization_code (code_hash, account, client_id, redirect_uri, code_challenge, resource, scope, expires_at, nonce, email_address, method_references, authenticated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULLIF($9, ''), NULLIF($10, ''), $11, $12);`
+	popCodeWithIdentityQuery       = `DELETE FROM oauth_authorization_code WHERE code_hash = $1 RETURNING account, client_id, redirect_uri, code_challenge, resource, scope, expires_at, COALESCE(nonce, ''), COALESCE(email_address, ''), method_references, authenticated_at;`
+
+	// selectActiveAuthenticationQuery is a sign-in neither ended nor expired, of an account not
+	// locked, with the account's address as it is now.
+	selectActiveAuthenticationQuery = `SELECT COALESCE(au.email_address, ''), a.email_address, au.method_references, au.created_at FROM authentication au JOIN account a ON a.id = au.account WHERE au.id = $1 AND au.account = $2 AND NOT au.ended AND au.expires_at > now() AND NOT a.locked;`
+
 	insertGrantQuery        = `INSERT INTO oauth_grant (account, client_id, resource, scope, key_thumbprint, created_at) VALUES ($1, $2, $3, $4, NULLIF($5, ''), $6) RETURNING id;`
 	insertRefreshTokenQuery = `INSERT INTO oauth_refresh_token (token_hash, oauth_grant, expires_at) VALUES ($1, $2, $3);`                                                                                                                                                                         //nolint:gosec // G101: a query naming its token column, not a credential.
 	selectRefreshTokenQuery = `SELECT rt.used_at, rt.expires_at, g.id, g.account, g.client_id, g.resource, g.scope, COALESCE(g.key_thumbprint, ''), g.created_at, g.revoked FROM oauth_refresh_token rt JOIN oauth_grant g ON g.id = rt.oauth_grant WHERE rt.token_hash = $1 FOR UPDATE OF rt, g;` //nolint:gosec // G101: a query naming its token column, not a credential.
@@ -36,16 +53,89 @@ const (
 )
 
 type Store struct {
-	db *sql.DB
+	db       *sql.DB
+	identity bool
 }
 
-var _ oauth.Store = (*Store)(nil)
+var (
+	_ oauth.Store         = (*Store)(nil)
+	_ oauth.IdentityStore = (*Store)(nil)
+)
 
-func New(db *sql.DB) (*Store, error) {
+func New(db *sql.DB, options ...postgres_store_config.Option) (*Store, error) {
 	if db == nil {
 		return nil, altshiftErrors.NewWithTrace(nil_error.New("sql db"))
 	}
-	return &Store{db: db}, nil
+	config := postgres_store_config.New(options...)
+	return &Store{db: db, identity: config.Identity}, nil
+}
+
+// identityColumns are the values of an identity's four columns, all null for none.
+func identityColumns(identity *oauth.Identity) (string, string, []string, sql.NullTime, error) {
+	if identity == nil {
+		return "", "", nil, sql.NullTime{}, nil
+	}
+	// A request's identity is told from none by its time, the one column every identity has.
+	if identity.AuthenticatedAt.IsZero() {
+		return "", "", nil, sql.NullTime{}, altshiftErrors.NewWithTrace(empty_error.New("identity authenticated at"))
+	}
+	return identity.Nonce, identity.EmailAddress, identity.MethodReferences, sql.NullTime{Time: identity.AuthenticatedAt, Valid: true}, nil
+}
+
+// identityScan reads an identity's four columns; Identity is nil where they are null.
+type identityScan struct {
+	nonce            string
+	emailAddress     string
+	methodReferences []string
+	authenticatedAt  sql.NullTime
+}
+
+func (i *identityScan) targets() []any {
+	return []any{&i.nonce, &i.emailAddress, postgres.TextArrayScanner{Target: &i.methodReferences}, &i.authenticatedAt}
+}
+
+func (i *identityScan) identity() *oauth.Identity {
+	if !i.authenticatedAt.Valid {
+		return nil
+	}
+	return &oauth.Identity{
+		Nonce:            i.nonce,
+		EmailAddress:     i.emailAddress,
+		MethodReferences: i.methodReferences,
+		AuthenticatedAt:  i.authenticatedAt.Time,
+	}
+}
+
+// ActiveAuthentication is the account's sign-in by its id, as the authentication table recorded it;
+// ErrNotFound where it has ended or expired, the account is locked, or either id is not one the
+// table could hold. ErrIdentityNotKept from a store not made to keep identities.
+func (s *Store) ActiveAuthentication(ctx context.Context, accountId string, authenticationId string) (*oauth.Authentication, error) {
+	if !s.identity {
+		return nil, altshiftErrors.NewWithTrace(oauth.ErrIdentityNotKept)
+	}
+	if accountId == "" {
+		return nil, altshiftErrors.NewWithTrace(empty_error.New("account id"))
+	}
+	if authenticationId == "" {
+		return nil, altshiftErrors.NewWithTrace(empty_error.New("authentication id"))
+	}
+	if !isUuid(accountId) || !isUuid(authenticationId) {
+		return nil, oauth.ErrNotFound
+	}
+
+	authentication := &oauth.Authentication{}
+	err := s.db.QueryRowContext(ctx, selectActiveAuthenticationQuery, authenticationId, accountId).Scan(
+		&authentication.EmailAddress, &authentication.AccountEmailAddress,
+		postgres.TextArrayScanner{Target: &authentication.MethodReferences}, &authentication.AuthenticatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, oauth.ErrNotFound
+	}
+	if err != nil {
+		return nil, altshiftErrors.NewWithTrace(fmt.Errorf("sql query row (select active authentication): %w", err), accountId, authenticationId)
+	}
+
+	return authentication, nil
 }
 
 func (s *Store) InsertAuthorizationRequest(ctx context.Context, request *oauth.AuthorizationRequest) (string, error) {
@@ -55,19 +145,29 @@ func (s *Store) InsertAuthorizationRequest(ctx context.Context, request *oauth.A
 	if request.AccountId == "" {
 		return "", altshiftErrors.NewWithTrace(empty_error.New("account id"))
 	}
+	if request.Identity != nil && !s.identity {
+		return "", altshiftErrors.NewWithTrace(oauth.ErrIdentityNotKept)
+	}
+	nonce, emailAddress, methodReferences, authenticatedAt, err := identityColumns(request.Identity)
+	if err != nil {
+		return "", err
+	}
 
 	// Requests no one answered are cleared on the way: there is nothing else to clear them.
 	if _, err := s.db.ExecContext(ctx, deleteExpiredRequestsQuery); err != nil {
 		return "", altshiftErrors.NewWithTrace(fmt.Errorf("sql exec (delete expired requests): %w", err))
 	}
 
-	var id string
-	err := s.db.QueryRowContext(
-		ctx, insertRequestQuery,
+	query, args := insertRequestQuery, []any{
 		request.AccountId, request.ClientId, request.ClientName, request.RedirectUri, request.State,
 		request.CodeChallenge, request.Resource, request.Scope, request.ExpiresAt,
-	).Scan(&id)
-	if err != nil {
+	}
+	if s.identity {
+		query, args = insertRequestWithIdentityQuery, append(args, nonce, emailAddress, methodReferences, authenticatedAt)
+	}
+
+	var id string
+	if err := s.db.QueryRowContext(ctx, query, args...).Scan(&id); err != nil {
 		return "", altshiftErrors.NewWithTrace(fmt.Errorf("sql query row (insert request): %w", err))
 	}
 
@@ -85,16 +185,22 @@ func (s *Store) PopAuthorizationRequest(ctx context.Context, id string) (*oauth.
 	}
 
 	request := &oauth.AuthorizationRequest{Id: id}
-	err := s.db.QueryRowContext(ctx, popRequestQuery, id).Scan(
+	query, targets := popRequestQuery, []any{
 		&request.AccountId, &request.ClientId, &request.ClientName, &request.RedirectUri, &request.State,
 		&request.CodeChallenge, &request.Resource, &request.Scope, &request.ExpiresAt,
-	)
+	}
+	var scanned identityScan
+	if s.identity {
+		query, targets = popRequestWithIdentityQuery, append(targets, scanned.targets()...)
+	}
+	err := s.db.QueryRowContext(ctx, query, id).Scan(targets...)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, oauth.ErrNotFound
 	}
 	if err != nil {
 		return nil, altshiftErrors.NewWithTrace(fmt.Errorf("sql query row (pop request): %w", err))
 	}
+	request.Identity = scanned.identity()
 
 	return request, nil
 }
@@ -106,15 +212,25 @@ func (s *Store) InsertAuthorizationCode(ctx context.Context, codeHash []byte, co
 	if code == nil {
 		return altshiftErrors.NewWithTrace(nil_error.New("authorization code"))
 	}
+	if code.Identity != nil && !s.identity {
+		return altshiftErrors.NewWithTrace(oauth.ErrIdentityNotKept)
+	}
+	nonce, emailAddress, methodReferences, authenticatedAt, err := identityColumns(code.Identity)
+	if err != nil {
+		return err
+	}
 
 	if _, err := s.db.ExecContext(ctx, deleteExpiredCodesQuery); err != nil {
 		return altshiftErrors.NewWithTrace(fmt.Errorf("sql exec (delete expired codes): %w", err))
 	}
 
-	if _, err := s.db.ExecContext(
-		ctx, insertCodeQuery,
+	query, args := insertCodeQuery, []any{
 		codeHash, code.AccountId, code.ClientId, code.RedirectUri, code.CodeChallenge, code.Resource, code.Scope, code.ExpiresAt,
-	); err != nil {
+	}
+	if s.identity {
+		query, args = insertCodeWithIdentityQuery, append(args, nonce, emailAddress, methodReferences, authenticatedAt)
+	}
+	if _, err := s.db.ExecContext(ctx, query, args...); err != nil {
 		return altshiftErrors.NewWithTrace(fmt.Errorf("sql exec (insert code): %w", err))
 	}
 
@@ -127,15 +243,21 @@ func (s *Store) PopAuthorizationCode(ctx context.Context, codeHash []byte) (*oau
 	}
 
 	code := &oauth.AuthorizationCode{}
-	err := s.db.QueryRowContext(ctx, popCodeQuery, codeHash).Scan(
+	query, targets := popCodeQuery, []any{
 		&code.AccountId, &code.ClientId, &code.RedirectUri, &code.CodeChallenge, &code.Resource, &code.Scope, &code.ExpiresAt,
-	)
+	}
+	var scanned identityScan
+	if s.identity {
+		query, targets = popCodeWithIdentityQuery, append(targets, scanned.targets()...)
+	}
+	err := s.db.QueryRowContext(ctx, query, codeHash).Scan(targets...)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, oauth.ErrNotFound
 	}
 	if err != nil {
 		return nil, altshiftErrors.NewWithTrace(fmt.Errorf("sql query row (pop code): %w", err))
 	}
+	code.Identity = scanned.identity()
 
 	return code, nil
 }

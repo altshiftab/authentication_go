@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"slices"
 	"sync"
 	"time"
 
@@ -30,11 +31,16 @@ type Store struct {
 	grants         map[string]*grant
 	refreshTokens  map[string]*refreshToken
 	lockedAccounts map[string]bool
+	// authentications are the sign-ins AddAuthentication was given, by account and authentication id.
+	authentications map[[2]string]*oauth.Authentication
 	// Accounts are the accounts the store knows, by id; an account not among them is not active.
 	Accounts map[string]bool
 }
 
-var _ oauth.Store = (*Store)(nil)
+var (
+	_ oauth.Store         = (*Store)(nil)
+	_ oauth.IdentityStore = (*Store)(nil)
+)
 
 // New is an empty store knowing the accounts given, each active.
 func New(accountIds ...string) *Store {
@@ -49,6 +55,8 @@ func New(accountIds ...string) *Store {
 		refreshTokens:  make(map[string]*refreshToken),
 		lockedAccounts: make(map[string]bool),
 		Accounts:       accounts,
+
+		authentications: make(map[[2]string]*oauth.Authentication),
 	}
 }
 
@@ -86,6 +94,7 @@ func (s *Store) InsertAuthorizationRequest(_ context.Context, request *oauth.Aut
 
 	stored := *request
 	stored.Id = newId()
+	stored.Identity = request.Identity.Clone()
 	s.requests[stored.Id] = &stored
 	return stored.Id, nil
 }
@@ -100,6 +109,7 @@ func (s *Store) PopAuthorizationRequest(_ context.Context, id string) (*oauth.Au
 	}
 	delete(s.requests, id)
 	popped := *request
+	popped.Identity = request.Identity.Clone()
 	return &popped, nil
 }
 
@@ -108,6 +118,7 @@ func (s *Store) InsertAuthorizationCode(_ context.Context, codeHash []byte, code
 	defer s.mutex.Unlock()
 
 	stored := *code
+	stored.Identity = code.Identity.Clone()
 	s.codes[string(codeHash)] = &stored
 	return nil
 }
@@ -122,6 +133,7 @@ func (s *Store) PopAuthorizationCode(_ context.Context, codeHash []byte) (*oauth
 	}
 	delete(s.codes, string(codeHash))
 	popped := *code
+	popped.Identity = code.Identity.Clone()
 	return &popped, nil
 }
 
@@ -233,4 +245,35 @@ func (s *Store) AccountActive(_ context.Context, accountId string) (bool, error)
 // active says whether the account is known and not locked. The lock is held.
 func (s *Store) active(accountId string) bool {
 	return s.Accounts[accountId] && !s.lockedAccounts[accountId]
+}
+
+// AddAuthentication has the store know a sign-in of the account's under the authentication id, as
+// the session manager would have recorded it; one already known is replaced.
+func (s *Store) AddAuthentication(accountId string, authenticationId string, authentication *oauth.Authentication) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	stored := *authentication
+	stored.MethodReferences = slices.Clone(authentication.MethodReferences)
+	s.authentications[[2]string{accountId, authenticationId}] = &stored
+}
+
+// EndAuthentication ends the sign-in, as signing out would.
+func (s *Store) EndAuthentication(accountId string, authenticationId string) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	delete(s.authentications, [2]string{accountId, authenticationId})
+}
+
+func (s *Store) ActiveAuthentication(_ context.Context, accountId string, authenticationId string) (*oauth.Authentication, error) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	authentication, ok := s.authentications[[2]string{accountId, authenticationId}]
+	if !ok || authentication == nil || !s.active(accountId) {
+		return nil, oauth.ErrNotFound
+	}
+	found := *authentication
+	found.MethodReferences = slices.Clone(authentication.MethodReferences)
+	return &found, nil
 }

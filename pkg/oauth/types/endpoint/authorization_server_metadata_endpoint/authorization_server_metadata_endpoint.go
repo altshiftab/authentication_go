@@ -29,6 +29,7 @@ type Metadata struct {
 	TokenEndpoint                              string   `json:"token_endpoint"`
 	RevocationEndpoint                         string   `json:"revocation_endpoint"`
 	RegistrationEndpoint                       string   `json:"registration_endpoint,omitzero"`
+	JwksUri                                    string   `json:"jwks_uri,omitzero"`
 	ResponseTypesSupported                     []string `json:"response_types_supported"`
 	GrantTypesSupported                        []string `json:"grant_types_supported"`
 	CodeChallengeMethodsSupported              []string `json:"code_challenge_methods_supported"`
@@ -41,6 +42,9 @@ type Metadata struct {
 
 type Endpoint struct {
 	*initialization_endpoint.Endpoint
+	// JwksPath is where the keys the server signs ID tokens with are published (jwks_endpoint), for
+	// a server that issues them; set before Initialize. Empty for one that does not.
+	JwksPath string
 }
 
 // Initialize has the endpoint describe the issuer, its authorization, token, revocation and -- if
@@ -78,6 +82,9 @@ func (e *Endpoint) Initialize(
 	}
 	if registrationPath != "" {
 		metadata.RegistrationEndpoint = issuer + registrationPath
+	}
+	if e.JwksPath != "" {
+		metadata.JwksUri = issuer + e.JwksPath
 	}
 	body, err := json.Marshal(metadata)
 	if err != nil {

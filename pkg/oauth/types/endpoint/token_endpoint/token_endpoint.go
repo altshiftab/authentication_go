@@ -5,6 +5,13 @@
 // with the verifier of the challenge it was asked with. A refresh token is spent as it is used and
 // replaced, and one coming back after it was spent revokes its grant. A grant lasts as long as its
 // refresh tokens are used, and never longer than its lifetime from when it was given.
+//
+// A code of an identity request is redeemed for an ID token instead (OpenID Connect Core section
+// 3.1.3.3), signed with a key of its own (Endpoint.IdTokenSigner), and for nothing that lasts: no
+// grant is given and no refresh token issued, the client signing the user in with the ID token and
+// keeping its own session after. The response carries an access token, as a token response must,
+// but nothing accepts it: the server has no userinfo endpoint, the ID token stating all the client
+// is told.
 package token_endpoint
 
 import (
@@ -23,6 +30,7 @@ import (
 	"github.com/altshiftab/authentication_go/pkg/log_masking"
 	"github.com/altshiftab/authentication_go/pkg/oauth"
 	"github.com/altshiftab/authentication_go/pkg/oauth/types/access_token"
+	"github.com/altshiftab/authentication_go/pkg/oauth/types/id_token"
 	"github.com/altshiftab/authentication_go/pkg/pkce"
 	altshiftCryptoInterfaces "github.com/altshiftab/utils_go/pkg/crypto/interfaces"
 	altshiftErrors "github.com/altshiftab/utils_go/pkg/errors"
@@ -53,7 +61,13 @@ const (
 	DefaultAccessTokenLifetime  = 15 * time.Minute
 	DefaultRefreshTokenLifetime = 30 * 24 * time.Hour
 	DefaultGrantLifetime        = 90 * 24 * time.Hour
+	// DefaultIdTokenLifetime is how long an ID token is good for: the client reads it as it arrives.
+	DefaultIdTokenLifetime = 5 * time.Minute
 )
+
+// ErrSharedKeyId is an ID token key named as the access token key is: a client and a resource
+// fetching keys by id would take one for the other.
+var ErrSharedKeyId = errors.New("the id token key has the access token key's id")
 
 // Response is a token response (RFC 6749 section 5.1).
 type Response struct {
@@ -62,6 +76,7 @@ type Response struct {
 	ExpiresIn    int64  `json:"expires_in"`
 	RefreshToken string `json:"refresh_token,omitzero"`
 	Scope        string `json:"scope,omitzero"`
+	IdToken      string `json:"id_token,omitzero"`
 }
 
 // ErrorResponse is a token error response (RFC 6749 section 5.2).
@@ -75,7 +90,14 @@ type Endpoint struct {
 	AccessTokenLifetime  time.Duration
 	RefreshTokenLifetime time.Duration
 	GrantLifetime        time.Duration
-	now                  func() time.Time
+	IdTokenLifetime      time.Duration
+	// IdTokenSigner signs the ID tokens codes of identity requests are redeemed for, naming the key
+	// by IdTokenKeyId. It is a key of its own, neither the session key nor the access token key, and
+	// its public half is what the jwks endpoint publishes. Nil redeems no such code. Set both before
+	// Initialize.
+	IdTokenSigner altshiftCryptoInterfaces.NamedSigner
+	IdTokenKeyId  string
+	now           func() time.Time
 
 	// Log is what the endpoint's audit lines carry beside their own fields; see New.
 	Log *log_options.Config
@@ -90,7 +112,9 @@ type issuer struct {
 }
 
 // Initialize has the endpoint issue tokens as the issuer, signed by the signer under keyId -- a key
-// of their own, which no service accepting sessions verifies with -- for the resources only.
+// of their own, which no service accepting sessions verifies with -- for the resources only. An
+// endpoint that issues ID tokens alone, with IdTokenSigner set, may be given no resource, and then
+// no signer.
 func (e *Endpoint) Initialize(
 	issuerUrl string,
 	signer altshiftCryptoInterfaces.NamedSigner,
@@ -101,14 +125,21 @@ func (e *Endpoint) Initialize(
 	if issuerUrl == "" {
 		return altshiftErrors.NewWithTrace(empty_error.New("issuer"))
 	}
-	if utils.IsNil(signer) {
+	issuesIdTokens := !utils.IsNil(e.IdTokenSigner)
+	if issuesIdTokens && e.IdTokenKeyId == "" {
+		return altshiftErrors.NewWithTrace(empty_error.New("id token key id"))
+	}
+	if len(resources) == 0 && !issuesIdTokens {
+		return altshiftErrors.NewWithTrace(empty_error.New("resources"))
+	}
+	if len(resources) != 0 && utils.IsNil(signer) {
 		return altshiftErrors.NewWithTrace(nil_error.New("signer"))
+	}
+	if issuesIdTokens && len(resources) != 0 && keyId == e.IdTokenKeyId {
+		return altshiftErrors.NewWithTrace(ErrSharedKeyId, keyId)
 	}
 	if utils.IsNil(store) {
 		return altshiftErrors.NewWithTrace(nil_error.New("store"))
-	}
-	if len(resources) == 0 {
-		return altshiftErrors.NewWithTrace(empty_error.New("resources"))
 	}
 	if e.now == nil {
 		e.now = time.Now
@@ -178,6 +209,9 @@ func (e *Endpoint) redeemCode(ctx context.Context, server *issuer, form url.Valu
 	case !pkce.ValidVerifier(verifier) || !pkce.MatchesS256(verifier, authorizationCode.CodeChallenge):
 		return e.refuse(ctx, http.StatusBadRequest, errorInvalidGrant, "The code verifier does not match the challenge.")
 	}
+	if authorizationCode.Identity != nil {
+		return e.redeemIdentity(ctx, server, form, authorizationCode, now)
+	}
 	if resource := form.Get("resource"); resource != "" && resource != authorizationCode.Resource {
 		return e.refuse(ctx, http.StatusBadRequest, "invalid_target", "The resource is not the one the code was issued for.")
 	}
@@ -212,6 +246,81 @@ func (e *Endpoint) redeemCode(ctx context.Context, server *issuer, form url.Valu
 
 	e.logIssued(ctx, grant, scopes, "authorization_code")
 	return issued, nil
+}
+
+// redeemIdentity answers a code of an identity request with an ID token, once its account is found
+// still active.
+func (e *Endpoint) redeemIdentity(
+	ctx context.Context,
+	server *issuer,
+	form url.Values,
+	authorizationCode *oauth.AuthorizationCode,
+	now time.Time,
+) (*muxResponse.Response, *response_error.ResponseError) {
+	if authorizationCode == nil || authorizationCode.Identity == nil {
+		return nil, &response_error.ResponseError{ServerError: altshiftErrors.NewWithTrace(nil_error.New("identity"))}
+	}
+	// The authorization endpoint answers an identity request where the token endpoint cannot: the
+	// two were set up apart, and the server's, not the client's, to put right.
+	if utils.IsNil(e.IdTokenSigner) {
+		return nil, &response_error.ResponseError{ServerError: altshiftErrors.NewWithTrace(nil_error.New("id token signer"))}
+	}
+	if form.Get("resource") != "" {
+		return e.refuse(ctx, http.StatusBadRequest, "invalid_target", "The code is for an ID token, not for a resource.")
+	}
+
+	active, err := server.store.AccountActive(ctx, authorizationCode.AccountId)
+	if err != nil {
+		return nil, &response_error.ResponseError{ServerError: altshiftErrors.New(fmt.Errorf("store account active: %w", err))}
+	}
+	if !active {
+		return e.refuse(ctx, http.StatusBadRequest, errorInvalidGrant, accountInactiveDescription)
+	}
+
+	identity := authorizationCode.Identity
+	lifetime := e.idTokenLifetime()
+	idToken, err := id_token.Mint(&id_token.Token{
+		Issuer:           server.issuer,
+		Subject:          authorizationCode.AccountId,
+		Audience:         authorizationCode.ClientId,
+		IssuedAt:         now,
+		ExpiresAt:        now.Add(lifetime),
+		AuthenticatedAt:  identity.AuthenticatedAt,
+		Nonce:            identity.Nonce,
+		MethodReferences: identity.MethodReferences,
+		EmailAddress:     identity.EmailAddress,
+	}, e.IdTokenSigner, e.IdTokenKeyId)
+	if err != nil {
+		return nil, &response_error.ResponseError{ServerError: altshiftErrors.New(fmt.Errorf("id token mint: %w", err))}
+	}
+	accessToken, err := oauth.NewSecret()
+	if err != nil {
+		return nil, &response_error.ResponseError{ServerError: altshiftErrors.NewWithTrace(fmt.Errorf("new secret: %w", err))}
+	}
+
+	body, err := json.Marshal(&Response{
+		AccessToken: accessToken,
+		TokenType:   "Bearer",
+		ExpiresIn:   int64(lifetime / time.Second),
+		Scope:       authorizationCode.Scope,
+		IdToken:     idToken,
+	})
+	if err != nil {
+		return nil, &response_error.ResponseError{ServerError: altshiftErrors.NewWithTrace(fmt.Errorf("json marshal (token response): %w", err))}
+	}
+
+	slog.InfoContext(ctx, "An OpenID Connect ID token was issued.", e.Log.Attrs(
+		e.Log.Event([]string{log_options.CategoryAuthentication}, []string{log_options.TypeStart}, "oauth_token_issuance", log_options.OutcomeSuccess, ""),
+		slog.Group("user", slog.String("id", authorizationCode.AccountId)),
+		slog.Group("oauth",
+			slog.String("grant_type", "authorization_code"),
+			slog.String("client_id", authorizationCode.ClientId),
+			slog.String("scope", authorizationCode.Scope),
+			slog.Bool("identity", true),
+		),
+	)...)
+
+	return &muxResponse.Response{Body: body, Headers: jsonHeaders(), SensitiveBody: true}, nil
 }
 
 func (e *Endpoint) refresh(ctx context.Context, server *issuer, form url.Values) (*muxResponse.Response, *response_error.ResponseError) {
@@ -439,6 +548,13 @@ func (e *Endpoint) refreshTokenLifetime() time.Duration {
 	return DefaultRefreshTokenLifetime
 }
 
+func (e *Endpoint) idTokenLifetime() time.Duration {
+	if e.IdTokenLifetime > 0 {
+		return e.IdTokenLifetime
+	}
+	return DefaultIdTokenLifetime
+}
+
 func (e *Endpoint) grantLifetime() time.Duration {
 	if e.GrantLifetime > 0 {
 		return e.GrantLifetime
@@ -451,7 +567,8 @@ func (e *Endpoint) MaskedUrlParams() []*schema.Url {
 	return nil
 }
 
-// MaskedBodyFields are the request's code, verifier and refresh token, and the response's tokens.
+// MaskedBodyFields are the request's code, verifier and refresh token, and the response's tokens,
+// its ID token among them.
 func (e *Endpoint) MaskedBodyFields() (*log_masking.BodyFields, error) {
 	own := &schema.Url{Path: e.Path}
 	return &log_masking.BodyFields{

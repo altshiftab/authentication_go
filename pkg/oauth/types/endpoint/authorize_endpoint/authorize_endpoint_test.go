@@ -29,6 +29,7 @@ func TestEndpoint_Initialize(t *testing.T) {
 		clients    ClientResolver
 		store      oauth.Store
 		resources  []*oauth.Resource
+		identities oauth.IdentityStore
 		wantErr    bool
 	}{
 		{name: "complete", authorizer: authorizer, issuer: "https://i", clients: clients, store: store, resources: resources},
@@ -37,6 +38,8 @@ func TestEndpoint_Initialize(t *testing.T) {
 		{name: "no clients", authorizer: authorizer, issuer: "https://i", store: store, resources: resources, wantErr: true},
 		{name: "no store", authorizer: authorizer, issuer: "https://i", clients: clients, resources: resources, wantErr: true},
 		{name: "no resources", authorizer: authorizer, issuer: "https://i", clients: clients, store: store, wantErr: true},
+		// A server of identities alone.
+		{name: "no resources, but identities", authorizer: authorizer, issuer: "https://i", clients: clients, store: store, identities: store},
 	}
 
 	for _, testCase := range testCases {
@@ -44,6 +47,9 @@ func TestEndpoint_Initialize(t *testing.T) {
 			t.Parallel()
 
 			endpoint := New()
+			if testCase.identities != nil {
+				endpoint.Identities = testCase.identities
+			}
 			err := endpoint.Initialize(testCase.authorizer, testCase.issuer, testCase.clients, testCase.store, testCase.resources)
 			if (err != nil) != testCase.wantErr {
 				t.Errorf("%s: err %v, want an error %t", testCase.name, err, testCase.wantErr)

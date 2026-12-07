@@ -17,6 +17,9 @@ import (
 	"github.com/altshiftab/authentication_go/pkg/oauth/types/memory_store"
 	"github.com/altshiftab/authentication_go/pkg/pkce"
 	altshiftCryptoEddsa "github.com/altshiftab/utils_go/pkg/crypto/eddsa"
+	altshiftCryptoInterfaces "github.com/altshiftab/utils_go/pkg/crypto/interfaces"
+	"github.com/altshiftab/utils_go/pkg/errors/types/empty_error"
+	"github.com/altshiftab/utils_go/pkg/errors/types/nil_error"
 )
 
 const (
@@ -162,6 +165,59 @@ func TestEndpoint_Initialize(t *testing.T) {
 	}
 	if err := New().Initialize("https://i", signer, "k", memory_store.New(), nil); err == nil {
 		t.Error("initialized without resources")
+	}
+}
+
+// An endpoint that issues ID tokens may issue nothing else, and names their key apart from the
+// access token key.
+func TestEndpoint_InitializeIdTokens(t *testing.T) {
+	t.Parallel()
+
+	signer := &altshiftCryptoEddsa.Method{}
+	idTokenSigner := &altshiftCryptoEddsa.Method{}
+	resources := []*oauth.Resource{{Url: resource}}
+
+	testCases := []struct {
+		name         string
+		signer       altshiftCryptoInterfaces.NamedSigner
+		keyId        string
+		resources    []*oauth.Resource
+		idTokenKeyId string
+		wantErr      error
+		wantEmpty    string
+		wantNil      string
+	}{
+		{name: "ID tokens alone", idTokenKeyId: "id-1"},
+		{name: "ID tokens and access tokens", signer: signer, keyId: "oauth-1", resources: resources, idTokenKeyId: "id-1"},
+		{name: "no ID token key id", idTokenKeyId: "", wantEmpty: "id token key id"},
+		{name: "the access token key's id", signer: signer, keyId: "k", resources: resources, idTokenKeyId: "k", wantErr: ErrSharedKeyId},
+		{name: "resources and no access token signer", resources: resources, idTokenKeyId: "id-1", wantNil: "signer"},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			endpoint := New()
+			endpoint.IdTokenSigner, endpoint.IdTokenKeyId = idTokenSigner, testCase.idTokenKeyId
+			err := endpoint.Initialize("https://i", testCase.signer, testCase.keyId, memory_store.New(), testCase.resources)
+			switch {
+			case testCase.wantErr != nil:
+				if !errors.Is(err, testCase.wantErr) {
+					t.Errorf("%s: %v, want %v", testCase.name, err, testCase.wantErr)
+				}
+			case testCase.wantEmpty != "":
+				if emptyError, ok := errors.AsType[*empty_error.Error](err); !ok || emptyError.Field != testCase.wantEmpty {
+					t.Errorf("%s: %v, want empty %s", testCase.name, err, testCase.wantEmpty)
+				}
+			case testCase.wantNil != "":
+				if nilError, ok := errors.AsType[*nil_error.Error](err); !ok || nilError.Field != testCase.wantNil {
+					t.Errorf("%s: %v, want nil %s", testCase.name, err, testCase.wantNil)
+				}
+			case err != nil || !endpoint.Initialized:
+				t.Errorf("%s: %v", testCase.name, err)
+			}
+		})
 	}
 }
 

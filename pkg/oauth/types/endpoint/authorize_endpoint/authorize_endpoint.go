@@ -11,6 +11,14 @@
 // A client the service's operator answers for -- a login of its own signing in through this one --
 // is not asked about: where it is registered with client.Client.SkipConsent and answered at an https
 // address, the user is sent back to it with a code at once, and a line in the audit log says so.
+//
+// A request with the scope openid is an identity request: it asks who the user is, in an ID token,
+// rather than access to a resource, and names none. Only a client registered for it
+// (client.Client.Identity) may make one, at an endpoint given an identity store (Endpoint.Identities)
+// to read the session's sign-in from. The ID token states what the session manager recorded of the
+// sign-in, so a session whose sign-in was recorded without its details -- one made before they were
+// recorded -- or whose account's address has changed since is refused with login_required: the user
+// signs in again, and the new session's sign-in is recorded.
 package authorize_endpoint
 
 import (
@@ -21,6 +29,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -55,6 +64,12 @@ const (
 	DefaultDecisionPath = decision_endpoint.DefaultPath
 	// RequestLifetime is how long the user has to answer the consent page.
 	RequestLifetime = 5 * time.Minute
+	// MaxNonceLength is the longest nonce an identity request may carry: a nonce is a value the
+	// client checks, not a place to keep data, and it is held until the code is redeemed.
+	MaxNonceLength = 512
+
+	// errorInvalidScope is the error for a scope the client may not have (RFC 6749 section 4.1.2.1).
+	errorInvalidScope = "invalid_scope"
 )
 
 type UrlInput struct {
@@ -66,6 +81,9 @@ type UrlInput struct {
 	CodeChallengeMethod string `json:"code_challenge_method,omitzero"`
 	Scope               string `json:"scope,omitzero"`
 	Resource            string `json:"resource,omitzero"`
+	// Nonce is an identity request's, which the ID token carries back (OpenID Connect Core section
+	// 3.1.2.1).
+	Nonce string `json:"nonce,omitzero"`
 }
 
 var urlInputParser = query_extractor.New[*UrlInput](query_extractor_config.WithAllowAdditionalParameters(true))
@@ -80,7 +98,10 @@ type ClientResolver interface {
 type Endpoint struct {
 	*initialization_endpoint.Endpoint
 	DecisionPath string
-	now          func() time.Time
+	// Identities is where the endpoint reads a session's sign-in from for an identity request; nil
+	// refuses every identity request. Set it before Initialize.
+	Identities oauth.IdentityStore
+	now        func() time.Time
 
 	// Log is what the endpoint's audit lines carry beside their own fields; see New.
 	Log *log_options.Config
@@ -88,7 +109,8 @@ type Endpoint struct {
 
 // Initialize has the endpoint take the user from the authorizer -- which should send someone with no
 // session to sign in -- know clients through the resolver, hold requests in the store, and allow
-// tokens for the resources only.
+// tokens for the resources only. It may be given no resource where it answers identity requests
+// alone, with Identities set.
 func (e *Endpoint) Initialize(
 	authorizer request_parser.RequestParser[*session_token.Token],
 	issuer string,
@@ -108,7 +130,7 @@ func (e *Endpoint) Initialize(
 	if utils.IsNil(store) {
 		return altshiftErrors.NewWithTrace(nil_error.New("store"))
 	}
-	if len(resources) == 0 {
+	if len(resources) == 0 && utils.IsNil(e.Identities) {
 		return altshiftErrors.NewWithTrace(empty_error.New("resources"))
 	}
 	if e.now == nil {
@@ -149,7 +171,11 @@ func (e *Endpoint) Initialize(
 		refuse := func(errorCode string, description string) (*muxResponse.Response, *response_error.ResponseError) {
 			slog.InfoContext(ctx, "An OAuth authorization request was refused.", e.Log.Attrs(
 				e.Log.Event([]string{log_options.CategoryAuthentication}, []string{log_options.TypeStart}, "oauth_authorization", log_options.OutcomeFailure, ""),
-				slog.Group("oauth", slog.String("error", errorCode), slog.String("client_id", input.ClientId)),
+				slog.Group("oauth",
+					slog.String("error", errorCode),
+					slog.String("error_description", description),
+					slog.String("client_id", input.ClientId),
+				),
 			)...)
 			return redirect(input.RedirectUri, issuer, map[string]string{
 				"error": errorCode, "error_description": description, "state": input.State,
@@ -165,16 +191,36 @@ func (e *Endpoint) Initialize(
 			return refuse("invalid_request", "A PKCE challenge by S256 is required.")
 		}
 
-		resource := oauth.FindResource(resources, input.Resource)
-		if resource == nil {
-			return refuse("invalid_target", "The resource is not one this server issues tokens for.")
-		}
 		scopes := strings.Fields(input.Scope)
-		if len(scopes) == 0 {
-			scopes = resource.Scopes
-		}
-		if !resource.AllowsScopes(scopes) {
-			return refuse("invalid_scope", "The scope is not one the resource has.")
+		var (
+			resourceName string
+			resourceUrl  string
+			identity     *oauth.Identity
+			// accountEmailAddress is the address an identity request's consent page names.
+			accountEmailAddress string
+		)
+		if slices.Contains(scopes, oauth.ScopeOpenId) {
+			var denial *refusal
+			var err error
+			identity, accountEmailAddress, denial, err = e.identity(ctx, sessionToken, resolved, input, scopes)
+			if err != nil {
+				return nil, &response_error.ResponseError{ServerError: err}
+			}
+			if denial != nil {
+				return refuse(denial.errorCode, denial.description)
+			}
+		} else {
+			resource := oauth.FindResource(resources, input.Resource)
+			if resource == nil {
+				return refuse("invalid_target", "The resource is not one this server issues tokens for.")
+			}
+			if len(scopes) == 0 {
+				scopes = resource.Scopes
+			}
+			if !resource.AllowsScopes(scopes) {
+				return refuse(errorInvalidScope, "The scope is not one the resource has.")
+			}
+			resourceName, resourceUrl = resource.Name, resource.Url
 		}
 		scope := strings.Join(scopes, " ")
 
@@ -185,9 +231,10 @@ func (e *Endpoint) Initialize(
 			RedirectUri:   input.RedirectUri,
 			State:         input.State,
 			CodeChallenge: input.CodeChallenge,
-			Resource:      resource.Url,
+			Resource:      resourceUrl,
 			Scope:         scope,
 			ExpiresAt:     e.now().Add(RequestLifetime),
+			Identity:      identity,
 		}
 
 		if skipsConsent(resolved, input.RedirectUri) {
@@ -199,12 +246,7 @@ func (e *Endpoint) Initialize(
 			slog.InfoContext(ctx, "An OAuth client the service answers for was authorized without asking the user.", e.Log.Attrs(
 				e.Log.Event([]string{log_options.CategoryAuthentication}, []string{log_options.TypeStart}, "oauth_authorization", log_options.OutcomeSuccess, ""),
 				slog.Group("user", slog.String("id", sessionToken.SubjectId)),
-				slog.Group("oauth",
-					slog.String("client_id", resolved.Id),
-					slog.String("resource", resource.Url),
-					slog.String("scope", scope),
-					slog.Bool("consent_skipped", true),
-				),
+				slog.Group("oauth", oauthAttributes(resolved.Id, resourceUrl, scope, identity != nil, true)...),
 			)...)
 
 			return redirect(input.RedirectUri, issuer, map[string]string{"code": code, "state": input.State})
@@ -215,17 +257,24 @@ func (e *Endpoint) Initialize(
 			return nil, &response_error.ResponseError{ServerError: altshiftErrors.New(fmt.Errorf("store insert authorization request: %w", err))}
 		}
 
-		body, headers, err := page.RenderConsent(&page.Consent{
+		consent := &page.Consent{
 			ClientName:     resolved.Name,
 			ClientId:       resolved.Id,
 			SelfRegistered: resolved.SelfRegistered,
 			RedirectUri:    input.RedirectUri,
-			ResourceName:   resource.Name,
-			ResourceUrl:    resource.Url,
+			ResourceName:   resourceName,
+			ResourceUrl:    resourceUrl,
 			Scope:          scope,
 			RequestId:      requestId,
 			DecisionPath:   e.DecisionPath,
-		})
+		}
+		if identity != nil {
+			consent.Identity = &page.IdentityConsent{
+				EmailAddress:       accountEmailAddress,
+				SharesEmailAddress: identity.EmailAddress != "",
+			}
+		}
+		body, headers, err := page.RenderConsent(consent)
 		if err != nil {
 			return nil, &response_error.ResponseError{ServerError: altshiftErrors.New(fmt.Errorf("page render consent: %w", err))}
 		}
@@ -236,6 +285,108 @@ func (e *Endpoint) Initialize(
 	e.Initialized = true
 
 	return nil
+}
+
+// refusal is a request refused with an OAuth error, sent back to the client.
+type refusal struct {
+	errorCode   string
+	description string
+}
+
+// identity is what an identity request's ID token is to state, and the account's address, which
+// its consent page names; or the refusal the request is answered with.
+func (e *Endpoint) identity(
+	ctx context.Context,
+	sessionToken *session_token.Token,
+	resolved *client.Client,
+	input *UrlInput,
+	scopes []string,
+) (*oauth.Identity, string, *refusal, error) {
+	if sessionToken == nil {
+		return nil, "", nil, altshiftErrors.NewWithTrace(nil_error.New("session token"))
+	}
+	if resolved == nil {
+		return nil, "", nil, altshiftErrors.NewWithTrace(nil_error.New("client"))
+	}
+	if input == nil {
+		return nil, "", nil, altshiftErrors.NewWithTrace(nil_error.New("url input"))
+	}
+
+	if utils.IsNil(e.Identities) {
+		return nil, "", &refusal{errorInvalidScope, "This server tells no application who its users are."}, nil
+	}
+	// A client registered for it beforehand alone; a self-registered client is held to that even
+	// where something gave it the field.
+	if !resolved.Identity || resolved.SelfRegistered {
+		return nil, "", &refusal{errorInvalidScope, "The application may not ask who the user is."}, nil
+	}
+	if input.Resource != "" {
+		return nil, "", &refusal{"invalid_target", "A request with the scope openid names no resource."}, nil
+	}
+	for _, scope := range scopes {
+		if scope != oauth.ScopeOpenId && scope != oauth.ScopeEmail {
+			return nil, "", &refusal{errorInvalidScope, "Only the scope email may be asked beside openid."}, nil
+		}
+	}
+	if len(input.Nonce) > MaxNonceLength {
+		return nil, "", &refusal{"invalid_request", "The nonce is too long."}, nil
+	}
+
+	signInAgain := &refusal{"login_required", "The user must sign in again."}
+	if sessionToken.AuthenticationId == "" {
+		return nil, "", signInAgain, nil
+	}
+	authentication, err := e.Identities.ActiveAuthentication(ctx, sessionToken.SubjectId, sessionToken.AuthenticationId)
+	if err != nil {
+		if errors.Is(err, oauth.ErrNotFound) {
+			return nil, "", signInAgain, nil
+		}
+		return nil, "", nil, altshiftErrors.New(
+			fmt.Errorf("identity store active authentication: %w", err),
+			sessionToken.SubjectId, sessionToken.AuthenticationId,
+		)
+	}
+	if authentication == nil {
+		return nil, "", nil, altshiftErrors.NewWithTrace(nil_error.New("authentication"))
+	}
+	// A sign-in recorded without its details states nothing to vouch for, and one made under an
+	// address the account no longer has vouches for an address that is no longer the account's.
+	if authentication.EmailAddress == "" ||
+		len(authentication.MethodReferences) == 0 ||
+		!strings.EqualFold(authentication.EmailAddress, authentication.AccountEmailAddress) {
+		return nil, "", signInAgain, nil
+	}
+	if authentication.AuthenticatedAt.IsZero() {
+		return nil, "", nil, altshiftErrors.NewWithTrace(empty_error.New("authenticated at"))
+	}
+
+	identity := &oauth.Identity{
+		Nonce:            input.Nonce,
+		MethodReferences: slices.Clone(authentication.MethodReferences),
+		AuthenticatedAt:  authentication.AuthenticatedAt,
+	}
+	if slices.Contains(scopes, oauth.ScopeEmail) {
+		identity.EmailAddress = authentication.AccountEmailAddress
+	}
+
+	return identity, authentication.AccountEmailAddress, nil, nil
+}
+
+// oauthAttributes are an authorization's audit fields: the resource where it is for one, and
+// whether it is an identity request.
+func oauthAttributes(clientId string, resourceUrl string, scope string, identity bool, consentSkipped bool) []any {
+	attributes := []any{slog.String("client_id", clientId)}
+	if resourceUrl != "" {
+		attributes = append(attributes, slog.String("resource", resourceUrl))
+	}
+	attributes = append(attributes, slog.String("scope", scope))
+	if identity {
+		attributes = append(attributes, slog.Bool("identity", true))
+	}
+	if consentSkipped {
+		attributes = append(attributes, slog.Bool("consent_skipped", true))
+	}
+	return attributes
 }
 
 // skipsConsent says whether the user is sent back to the client without being asked: a client

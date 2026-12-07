@@ -16,3 +16,12 @@ func TestStoreContract(t *testing.T) {
 	store.LockAccount("a-locked-account")
 	StoreContract(t, store, "an-account", "a-locked-account")
 }
+
+// The identity contract holds of the memory store too.
+//
+//nolint:tparallel // As above.
+func TestIdentityContract(t *testing.T) {
+	t.Parallel()
+
+	IdentityContract(t, memory_store.New("an-account"), "an-account")
+}
