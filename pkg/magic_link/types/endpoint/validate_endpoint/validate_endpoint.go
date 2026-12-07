@@ -246,7 +246,17 @@ func (e *Endpoint) Initialize(
 			httpContext.User = e.Log.User("", emailAddress)
 		}
 
-		response, responseError := sessionManager.CreateSession(ctx, authentication_method.MagicLink, emailAddress, nonceHash[:])
+		location := redirectUrlString
+		if verifiedToken.RedirectUrl != "" {
+			location = verifiedToken.RedirectUrl
+		}
+
+		response, responseError := sessionManager.CreateSession(
+			session_manager.ContextWithReturnUrl(ctx, location),
+			authentication_method.MagicLink,
+			emailAddress,
+			nonceHash[:],
+		)
 		if responseError != nil {
 			return nil, responseError
 		}
@@ -271,11 +281,6 @@ func (e *Endpoint) Initialize(
 			logAttributes = append(logAttributes, slog.Group("user", userAttributes...))
 		}
 		slog.InfoContext(ctx, "A magic link authenticated a user.", e.Log.Attrs(logAttributes...)...)
-
-		location := redirectUrlString
-		if verifiedToken.RedirectUrl != "" {
-			location = verifiedToken.RedirectUrl
-		}
 
 		response.StatusCode = http.StatusSeeOther
 		response.Headers = append(

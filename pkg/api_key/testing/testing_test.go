@@ -322,8 +322,8 @@ func TestNewDatabase(t *testing.T) {
 	).Scan(&tables); err != nil {
 		t.Fatalf("count tables: %v", err)
 	}
-	if tables != 12 {
-		t.Errorf("got %d tables, want 12", tables)
+	if tables != 13 {
+		t.Errorf("got %d tables, want 13", tables)
 	}
 
 	if err := database.Close(); err != nil {

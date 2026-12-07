@@ -21,6 +21,15 @@
 // sent to sign in again where the endpoint is given where (Endpoint.SignInUrl), and comes back here
 // with a session whose sign-in is recorded. Otherwise, or where the sign-in is a minute old and still
 // cannot vouch, the request is refused with login_required.
+//
+// A service that signs people in for its operator's logins without keeping accounts for them -- a
+// central login vouching, to a tenant's own login, for that tenant's members -- names them through a
+// resolver (Endpoint.Subjects). It is asked of an identity request from a client that skips consent,
+// once the client, its address and the request have been checked, and before the session: someone
+// the service has just signed in for this request is who the request is for, whatever session the
+// browser still holds. Whom it names gets a code marked accountless, which the token endpoint
+// redeems without looking for an account. Where it names no one, the session answers as it would
+// without one, and a request with no session is sent to sign in as the authorizer sends it.
 package authorize_endpoint
 
 import (
@@ -47,6 +56,7 @@ import (
 	altshiftErrors "github.com/altshiftab/utils_go/pkg/errors"
 	"github.com/altshiftab/utils_go/pkg/errors/types/empty_error"
 	"github.com/altshiftab/utils_go/pkg/errors/types/nil_error"
+	muxPkg "github.com/altshiftab/utils_go/pkg/http/mux"
 	"github.com/altshiftab/utils_go/pkg/http/mux/types/endpoint"
 	"github.com/altshiftab/utils_go/pkg/http/mux/types/endpoint/initialization_endpoint"
 	"github.com/altshiftab/utils_go/pkg/http/mux/types/request_parser"
@@ -57,6 +67,7 @@ import (
 	muxResponse "github.com/altshiftab/utils_go/pkg/http/mux/types/response"
 	"github.com/altshiftab/utils_go/pkg/http/mux/types/response_error"
 	muxUtils "github.com/altshiftab/utils_go/pkg/http/mux/utils"
+	altshiftHttpTypes "github.com/altshiftab/utils_go/pkg/http/types"
 	"github.com/altshiftab/utils_go/pkg/http/types/http_context_extractor/http_context_extractor_config"
 	altshiftReflect "github.com/altshiftab/utils_go/pkg/reflect"
 	"github.com/altshiftab/utils_go/pkg/schema"
@@ -82,6 +93,9 @@ const (
 
 	// errorInvalidScope is the error for a scope the client may not have (RFC 6749 section 4.1.2.1).
 	errorInvalidScope = "invalid_scope"
+
+	// parameterState is the parameter the client's state is sent back in.
+	parameterState = "state"
 )
 
 type UrlInput struct {
@@ -107,12 +121,57 @@ type ClientResolver interface {
 	Resolve(ctx context.Context, clientId string) (*client.Client, error)
 }
 
+// Subject is someone an identity request is answered for without an account of the service's own:
+// someone the service has just signed in for a client that knows them, rather than for itself. See
+// SubjectResolver.
+type Subject struct {
+	// Id is what the ID token names them by, its "sub": the client's own name for them, say.
+	Id string
+	// EmailAddress is the address they signed in by, which the ID token states where the client
+	// asked for the scope email.
+	EmailAddress string
+	// MethodReferences are the methods they signed in by, as "amr" names them.
+	MethodReferences []string
+	// AuthenticatedAt is when they signed in.
+	AuthenticatedAt time.Time
+	// Headers go on the response that sends them back to the client: one expiring what the resolver
+	// read, say, so that it answers one request alone.
+	Headers []*muxResponse.HeaderEntry
+}
+
+// RefusalError is a resolver's refusal of a request, sent back to the client as an OAuth error.
+type RefusalError struct {
+	// ErrorCode is the OAuth error, as access_denied.
+	ErrorCode   string
+	Description string
+}
+
+func (r *RefusalError) Error() string {
+	return "refused: " + r.ErrorCode + ": " + r.Description
+}
+
+// SubjectResolver names whom an identity request is for, where the service vouches for someone it has
+// just signed in without an account of its own.
+type SubjectResolver interface {
+	// Subject is whom the request is for, or nil where the resolver knows of no one, the session then
+	// answering the request as it would without a resolver. It is asked once the client, its
+	// redirect URI and the request are checked, and only for an identity request of a client that
+	// skips consent. A *RefusalError refuses the request to the client; any other error is the server's.
+	Subject(ctx context.Context, request *http.Request, resolved *client.Client, input *UrlInput) (*Subject, error)
+}
+
 type Endpoint struct {
 	*initialization_endpoint.Endpoint
 	DecisionPath string
 	// Identities is where the endpoint reads a session's sign-in from for an identity request; nil
 	// refuses every identity request. Set it before Initialize.
 	Identities oauth.IdentityStore
+	// Subjects, where set, names whom an identity request is for before its session is asked; see
+	// SubjectResolver. A request it answers needs no session, and one it does not is refused for
+	// want of a session only once it has been asked: the authorizer's refusal is held until then.
+	// It needs Identities beside it, which answer the requests it does not, and a store that keeps
+	// accountless codes. Set it before Initialize.
+	Subjects SubjectResolver
 	// SignInUrl, where set, is where an identity request whose session cannot vouch for its holder
 	// is sent to sign in again, with the request's own URL in its "redirect" parameter, as the
 	// authorizer sends someone with no session. The sign-in there must make a new session even for
@@ -151,15 +210,24 @@ func (e *Endpoint) Initialize(
 	if len(resources) == 0 && utils.IsNil(e.Identities) {
 		return altshiftErrors.NewWithTrace(empty_error.New("resources"))
 	}
+	// The requests the resolver answers are some of the identity requests; the rest are the
+	// sessions'.
+	if !utils.IsNil(e.Subjects) && utils.IsNil(e.Identities) {
+		return altshiftErrors.NewWithTrace(nil_error.New("identity store"))
+	}
 	if e.now == nil {
 		e.now = time.Now
 	}
 
-	e.AuthenticationParser = adapter.New(authorizer)
+	if utils.IsNil(e.Subjects) {
+		e.AuthenticationParser = adapter.New(authorizer)
+	} else {
+		e.AuthenticationParser = adapter.New(optionalSession(authorizer))
+	}
 	e.Handler = func(request *http.Request, _ []byte) (*muxResponse.Response, *response_error.ResponseError) {
 		ctx := request.Context()
 
-		sessionToken, responseError := muxUtils.GetServerNonZeroParsedRequestAuthentication[*session_token.Token](ctx)
+		sessionToken, noSession, responseError := e.session(ctx)
 		if responseError != nil {
 			return nil, responseError
 		}
@@ -196,7 +264,7 @@ func (e *Endpoint) Initialize(
 				),
 			)...)
 			return redirect(input.RedirectUri, issuer, map[string]string{
-				"error": errorCode, "error_description": description, "state": input.State,
+				"error": errorCode, "error_description": description, parameterState: input.State,
 			})
 		}
 
@@ -210,6 +278,32 @@ func (e *Endpoint) Initialize(
 		}
 
 		scopes := strings.Fields(input.Scope)
+		identityRequest := slices.Contains(scopes, oauth.ScopeOpenId)
+		if identityRequest {
+			if denial := e.identityRequestRefusal(resolved, input, scopes); denial != nil {
+				return refuse(denial.errorCode, denial.description)
+			}
+			if !utils.IsNil(e.Subjects) && skipsConsent(resolved, input.RedirectUri) {
+				subject, err := e.Subjects.Subject(ctx, request, resolved, input)
+				if resolverRefusal, ok := errors.AsType[*RefusalError](err); ok && resolverRefusal != nil {
+					return refuse(resolverRefusal.ErrorCode, resolverRefusal.Description)
+				}
+				if err != nil {
+					return nil, &response_error.ResponseError{ServerError: altshiftErrors.New(fmt.Errorf("subject resolver subject: %w", err))}
+				}
+				if subject != nil {
+					return e.answerSubject(ctx, issuer, store, resolved, input, scopes, subject)
+				}
+			}
+		}
+		// No one but the session's holder is left for the request to be for.
+		if sessionToken == nil {
+			if noSession == nil {
+				return nil, &response_error.ResponseError{ServerError: altshiftErrors.NewWithTrace(nil_error.New("session token"))}
+			}
+			return nil, noSession
+		}
+
 		var (
 			resourceName string
 			resourceUrl  string
@@ -217,10 +311,10 @@ func (e *Endpoint) Initialize(
 			// accountEmailAddress is the address an identity request's consent page names.
 			accountEmailAddress string
 		)
-		if slices.Contains(scopes, oauth.ScopeOpenId) {
+		if identityRequest {
 			var denial *refusal
 			var err error
-			identity, accountEmailAddress, denial, err = e.identity(ctx, sessionToken, resolved, input, scopes)
+			identity, accountEmailAddress, denial, err = e.identity(ctx, sessionToken, input, scopes)
 			if err != nil {
 				return nil, &response_error.ResponseError{ServerError: err}
 			}
@@ -270,7 +364,7 @@ func (e *Endpoint) Initialize(
 				slog.Group("oauth", oauthAttributes(resolved.Id, resourceUrl, scope, identity != nil, true)...),
 			)...)
 
-			return redirect(input.RedirectUri, issuer, map[string]string{"code": code, "state": input.State})
+			return redirect(input.RedirectUri, issuer, map[string]string{"code": code, parameterState: input.State})
 		}
 
 		requestId, err := store.InsertAuthorizationRequest(ctx, authorizationRequest)
@@ -355,46 +449,55 @@ func isText(value string) bool {
 	return utf8.ValidString(value) && !strings.ContainsFunc(value, unicode.IsControl)
 }
 
-// identity is what an identity request's ID token is to state, and the account's address, which
-// its consent page names; or the refusal the request is answered with.
+// identityRequestRefusal is the refusal an identity request is answered with whoever it is for, or
+// nil for one that may be answered.
+func (e *Endpoint) identityRequestRefusal(resolved *client.Client, input *UrlInput, scopes []string) *refusal {
+	if resolved == nil || input == nil {
+		return &refusal{errorCode: "server_error", description: "The request could not be read."}
+	}
+	if utils.IsNil(e.Identities) {
+		return &refusal{errorCode: errorInvalidScope, description: "This server tells no application who its users are."}
+	}
+	// A client registered for it beforehand alone; a self-registered client is held to that even
+	// where something gave it the field.
+	if !resolved.Identity || resolved.SelfRegistered {
+		return &refusal{errorCode: errorInvalidScope, description: "The application may not ask who the user is."}
+	}
+	if input.Resource != "" {
+		return &refusal{errorCode: "invalid_target", description: "A request with the scope openid names no resource."}
+	}
+	for _, scope := range scopes {
+		if scope != oauth.ScopeOpenId && scope != oauth.ScopeEmail {
+			return &refusal{errorCode: errorInvalidScope, description: "Only the scope email may be asked beside openid."}
+		}
+	}
+	if len(input.Nonce) > MaxNonceLength {
+		return &refusal{errorCode: "invalid_request", description: "The nonce is too long."}
+	}
+	if !isText(input.Nonce) {
+		return &refusal{errorCode: "invalid_request", description: "The nonce is not text."}
+	}
+
+	return nil
+}
+
+// identity is what an identity request's ID token is to state of the session's holder, and the
+// account's address, which its consent page names; or the refusal the request is answered with. The
+// request is one identityRequestRefusal has passed.
 func (e *Endpoint) identity(
 	ctx context.Context,
 	sessionToken *session_token.Token,
-	resolved *client.Client,
 	input *UrlInput,
 	scopes []string,
 ) (*oauth.Identity, string, *refusal, error) {
 	if sessionToken == nil {
 		return nil, "", nil, altshiftErrors.NewWithTrace(nil_error.New("session token"))
 	}
-	if resolved == nil {
-		return nil, "", nil, altshiftErrors.NewWithTrace(nil_error.New("client"))
-	}
 	if input == nil {
 		return nil, "", nil, altshiftErrors.NewWithTrace(nil_error.New("url input"))
 	}
-
 	if utils.IsNil(e.Identities) {
-		return nil, "", &refusal{errorCode: errorInvalidScope, description: "This server tells no application who its users are."}, nil
-	}
-	// A client registered for it beforehand alone; a self-registered client is held to that even
-	// where something gave it the field.
-	if !resolved.Identity || resolved.SelfRegistered {
-		return nil, "", &refusal{errorCode: errorInvalidScope, description: "The application may not ask who the user is."}, nil
-	}
-	if input.Resource != "" {
-		return nil, "", &refusal{errorCode: "invalid_target", description: "A request with the scope openid names no resource."}, nil
-	}
-	for _, scope := range scopes {
-		if scope != oauth.ScopeOpenId && scope != oauth.ScopeEmail {
-			return nil, "", &refusal{errorCode: errorInvalidScope, description: "Only the scope email may be asked beside openid."}, nil
-		}
-	}
-	if len(input.Nonce) > MaxNonceLength {
-		return nil, "", &refusal{errorCode: "invalid_request", description: "The nonce is too long."}, nil
-	}
-	if !isText(input.Nonce) {
-		return nil, "", &refusal{errorCode: "invalid_request", description: "The nonce is not text."}, nil
+		return nil, "", nil, altshiftErrors.NewWithTrace(nil_error.New("identity store"))
 	}
 
 	signInAgain := &refusal{errorCode: "login_required", description: "The user must sign in again.", signInAgain: true}
@@ -439,6 +542,130 @@ func (e *Endpoint) identity(
 	}
 
 	return identity, authentication.AccountEmailAddress, nil, nil
+}
+
+// sessionOutcome is what the authorizer made of a request at an endpoint with a resolver: the
+// session, or the authorizer's refusal, held until the resolver has named no one.
+type sessionOutcome struct {
+	token   *session_token.Token
+	refusal *response_error.ResponseError
+}
+
+// GetUser is the user the request log names, as the session names them; none without a session.
+func (o *sessionOutcome) GetUser() *schema.User {
+	if o == nil || o.token == nil {
+		return nil
+	}
+	return o.token.GetUser()
+}
+
+// optionalSession is the authorizer, its refusal held rather than sent. A fault is sent all the same:
+// it is the server's, whoever the request is for.
+func optionalSession(authorizer request_parser.RequestParser[*session_token.Token]) request_parser.RequestParser[*sessionOutcome] {
+	return request_parser.New(func(request *http.Request) (*sessionOutcome, *response_error.ResponseError) {
+		token, refusal := authorizer.Parse(request)
+		if refusal != nil {
+			if refusal.ServerError != nil {
+				return nil, refusal
+			}
+			return &sessionOutcome{refusal: refusal}, nil
+		}
+		if token == nil {
+			return nil, &response_error.ResponseError{ServerError: altshiftErrors.NewWithTrace(nil_error.New("session token"))}
+		}
+		return &sessionOutcome{token: token}, nil
+	})
+}
+
+// session is the request's session, or, at an endpoint with a resolver, the authorizer's refusal of
+// it.
+func (e *Endpoint) session(ctx context.Context) (*session_token.Token, *response_error.ResponseError, *response_error.ResponseError) {
+	if utils.IsNil(e.Subjects) {
+		sessionToken, responseError := muxUtils.GetServerNonZeroParsedRequestAuthentication[*session_token.Token](ctx)
+		return sessionToken, nil, responseError
+	}
+
+	outcome, responseError := muxUtils.GetServerNonZeroParsedRequestAuthentication[*sessionOutcome](ctx)
+	if responseError != nil {
+		return nil, nil, responseError
+	}
+	if outcome.token == nil && outcome.refusal == nil {
+		return nil, nil, &response_error.ResponseError{ServerError: altshiftErrors.NewWithTrace(nil_error.New("session token"))}
+	}
+	return outcome.token, outcome.refusal, nil
+}
+
+// answerSubject sends the user back to the client with an accountless code for whom the resolver
+// named.
+func (e *Endpoint) answerSubject(
+	ctx context.Context,
+	issuer string,
+	store oauth.Store,
+	resolved *client.Client,
+	input *UrlInput,
+	scopes []string,
+	subject *Subject,
+) (*muxResponse.Response, *response_error.ResponseError) {
+	// An ID token names whom it is for, and states how and when they signed in.
+	switch {
+	case subject.Id == "":
+		return nil, &response_error.ResponseError{ServerError: altshiftErrors.NewWithTrace(empty_error.New("subject id"))}
+	case len(subject.MethodReferences) == 0:
+		return nil, &response_error.ResponseError{ServerError: altshiftErrors.NewWithTrace(empty_error.New("subject method references"))}
+	case subject.AuthenticatedAt.IsZero():
+		return nil, &response_error.ResponseError{ServerError: altshiftErrors.NewWithTrace(empty_error.New("subject authenticated at"))}
+	}
+
+	identity := &oauth.Identity{
+		Nonce:            input.Nonce,
+		MethodReferences: slices.Clone(subject.MethodReferences),
+		AuthenticatedAt:  subject.AuthenticatedAt,
+	}
+	if slices.Contains(scopes, oauth.ScopeEmail) {
+		if subject.EmailAddress == "" {
+			return nil, &response_error.ResponseError{ServerError: altshiftErrors.NewWithTrace(empty_error.New("subject email address"))}
+		}
+		identity.EmailAddress = subject.EmailAddress
+	}
+	scope := strings.Join(scopes, " ")
+
+	now := e.now()
+	code, err := oauth.IssueAuthorizationCode(ctx, store, &oauth.AuthorizationRequest{
+		AccountId:     subject.Id,
+		ClientId:      resolved.Id,
+		ClientName:    resolved.Name,
+		RedirectUri:   input.RedirectUri,
+		State:         input.State,
+		CodeChallenge: input.CodeChallenge,
+		Scope:         scope,
+		ExpiresAt:     now.Add(RequestLifetime),
+		Identity:      identity,
+		Accountless:   true,
+	}, now)
+	if err != nil {
+		return nil, &response_error.ResponseError{ServerError: altshiftErrors.New(fmt.Errorf("issue authorization code: %w", err))}
+	}
+
+	// The request log names them as it names a session's holder, by the id the token names them by.
+	if httpContext, ok := ctx.Value(muxPkg.MuxHttpContextContextKey).(*altshiftHttpTypes.HttpContext); ok && httpContext != nil {
+		httpContext.User = &schema.User{Id: subject.Id}
+	}
+	slog.InfoContext(ctx, "An OAuth client the service answers for was authorized without asking the user.", e.Log.Attrs(
+		e.Log.Event([]string{log_options.CategoryAuthentication}, []string{log_options.TypeStart}, "oauth_authorization", log_options.OutcomeSuccess, ""),
+		slog.Group("user", slog.String("id", subject.Id)),
+		slog.Group("oauth", append(oauthAttributes(resolved.Id, "", scope, true, true), slog.Bool("accountless", true))...),
+	)...)
+
+	response, responseError := redirect(input.RedirectUri, issuer, map[string]string{"code": code, parameterState: input.State})
+	if responseError != nil {
+		return nil, responseError
+	}
+	if response == nil {
+		return nil, &response_error.ResponseError{ServerError: altshiftErrors.NewWithTrace(nil_error.New("response"))}
+	}
+	response.Headers = append(response.Headers, subject.Headers...)
+
+	return response, nil
 }
 
 // oauthAttributes are an authorization's audit fields: the resource where it is for one, and

@@ -17,6 +17,7 @@ import (
 	"github.com/altshiftab/authentication_go/pkg/oauth/types/postgres_store/postgres_store_config"
 	altshiftSqlTesting "github.com/altshiftab/utils_go/pkg/database/sql/testing"
 	"github.com/altshiftab/utils_go/pkg/errors/types/empty_error"
+	"github.com/altshiftab/utils_go/pkg/errors/types/nil_error"
 )
 
 func TestMain(m *testing.M) {
@@ -146,6 +147,176 @@ func TestStore_ContractWithIdentity(t *testing.T) {
 	}
 	oauthTesting.StoreContract(t, store, active.Id, locked.Id)
 	oauthTesting.IdentityContract(t, store, active.Id)
+}
+
+// A store that keeps accountless codes keeps them apart, marked, and the rest as any store does.
+//
+//nolint:tparallel // As above.
+func TestStore_ContractWithAccountless(t *testing.T) {
+	t.Parallel()
+
+	db := apiKeyTesting.Db(t)
+	active, err := apiKeyTesting.InsertAccount(t.Context(), db, apiKeyTesting.Unique("account@example.test"), "")
+	if err != nil {
+		t.Fatalf("insert account: %v", err)
+	}
+	locked, err := apiKeyTesting.InsertAccount(t.Context(), db, apiKeyTesting.Unique("account@example.test"), "")
+	if err != nil {
+		t.Fatalf("insert account: %v", err)
+	}
+	if _, err := db.ExecContext(t.Context(), `UPDATE account SET locked = true WHERE id = $1;`, locked.Id); err != nil {
+		t.Fatalf("lock account: %v", err)
+	}
+
+	store, err := New(db, postgres_store_config.WithIdentity(true), postgres_store_config.WithAccountless(true))
+	if err != nil {
+		t.Fatalf("new: %v", err)
+	}
+	oauthTesting.StoreContract(t, store, active.Id, locked.Id)
+	oauthTesting.IdentityContract(t, store, active.Id)
+	oauthTesting.AccountlessContract(t, store, active.Id)
+}
+
+// An accountless code the store cannot keep as one is refused, never kept as something else: by a
+// store not made to keep them, and without what an ID token needs.
+func TestStore_AccountlessRefusals(t *testing.T) {
+	t.Parallel()
+
+	db := apiKeyTesting.Db(t)
+	keeping, err := New(db, postgres_store_config.WithIdentity(true), postgres_store_config.WithAccountless(true))
+	if err != nil {
+		t.Fatalf("new: %v", err)
+	}
+	notKeeping, err := New(db, postgres_store_config.WithIdentity(true))
+	if err != nil {
+		t.Fatalf("new: %v", err)
+	}
+	newCode := func(change func(code *oauth.AuthorizationCode)) *oauth.AuthorizationCode {
+		code := &oauth.AuthorizationCode{
+			AccountId: "a-member", ClientId: "a-client", RedirectUri: "https://client.example/cb", CodeChallenge: "a-challenge",
+			Scope: "openid", ExpiresAt: time.Now().Add(time.Minute), Accountless: true,
+			Identity: &oauth.Identity{MethodReferences: []string{"otp"}, AuthenticatedAt: time.Now()},
+		}
+		if change != nil {
+			change(code)
+		}
+		return code
+	}
+
+	testCases := []struct {
+		name      string
+		store     *Store
+		code      *oauth.AuthorizationCode
+		wantErr   error
+		wantField string
+	}{
+		{name: "a store not made to keep them", store: notKeeping, code: newCode(nil), wantErr: oauth.ErrAccountlessNotKept},
+		{name: "for a resource", store: keeping, code: newCode(func(code *oauth.AuthorizationCode) { code.Resource = "https://resource.example/mcp" }), wantErr: oauth.ErrAccountlessNotKept},
+		{name: "naming no one", store: keeping, code: newCode(func(code *oauth.AuthorizationCode) { code.AccountId = "" }), wantField: "subject"},
+		{name: "with no identity", store: keeping, code: newCode(func(code *oauth.AuthorizationCode) { code.Identity = nil }), wantField: "accountless code identity"},
+		{
+			name: "with no methods", store: keeping, code: newCode(func(code *oauth.AuthorizationCode) { code.Identity.MethodReferences = nil }),
+			wantField: "accountless code method references",
+		},
+		{
+			name: "with no time of sign-in", store: keeping, code: newCode(func(code *oauth.AuthorizationCode) { code.Identity.AuthenticatedAt = time.Time{} }),
+			wantField: "identity authenticated at",
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			codeHash := oauth.HashSecret(rand.Text())
+			err := testCase.store.InsertAuthorizationCode(t.Context(), codeHash, testCase.code)
+			switch {
+			case testCase.wantErr != nil:
+				if !errors.Is(err, testCase.wantErr) {
+					t.Errorf("%s: %v, want %v", testCase.name, err, testCase.wantErr)
+				}
+			default:
+				if fieldError, ok := errors.AsType[*empty_error.Error](err); ok && fieldError.Field == testCase.wantField {
+					break
+				}
+				if nilError, ok := errors.AsType[*nil_error.Error](err); ok && nilError.Field == testCase.wantField {
+					break
+				}
+				t.Errorf("%s: %v, want %s refused", testCase.name, err, testCase.wantField)
+			}
+			if _, err := keeping.PopAuthorizationCode(t.Context(), codeHash); !errors.Is(err, oauth.ErrNotFound) {
+				t.Errorf("%s: kept all the same: %v", testCase.name, err)
+			}
+		})
+	}
+}
+
+// An accountless code holds someone's address, of whom the service keeps nothing else, and one never
+// redeemed is cleared by the next code issued or redeemed, rather than waiting for its own.
+func TestStore_AccountlessExpiredCleared(t *testing.T) {
+	t.Parallel()
+
+	db := apiKeyTesting.Db(t)
+	store, err := New(db, postgres_store_config.WithIdentity(true), postgres_store_config.WithAccountless(true))
+	if err != nil {
+		t.Fatalf("new: %v", err)
+	}
+	newCode := func(expiresAt time.Time) *oauth.AuthorizationCode {
+		return &oauth.AuthorizationCode{
+			AccountId: "a-member", ClientId: "a-client", RedirectUri: "https://client.example/cb", CodeChallenge: "a-challenge",
+			Scope: "openid email", ExpiresAt: expiresAt, Accountless: true,
+			Identity: &oauth.Identity{EmailAddress: "member@example.com", MethodReferences: []string{"otp"}, AuthenticatedAt: time.Now()},
+		}
+	}
+	remaining := func(codeHash []byte) int {
+		var count int
+		if err := db.QueryRowContext(t.Context(), `SELECT count(*) FROM oauth_accountless_authorization_code WHERE code_hash = $1;`, codeHash).Scan(&count); err != nil {
+			t.Fatalf("count: %v", err)
+		}
+		return count
+	}
+
+	testCases := []struct {
+		name string
+		// next is what is done after the expired code is kept.
+		next func(t *testing.T) error
+	}{
+		{
+			name: "by a code issued",
+			next: func(t *testing.T) error {
+				return store.InsertAuthorizationCode(t.Context(), oauth.HashSecret(rand.Text()), newCode(time.Now().Add(time.Minute)))
+			},
+		},
+		{
+			name: "by a code redeemed",
+			next: func(t *testing.T) error {
+				if _, err := store.PopAuthorizationCode(t.Context(), oauth.HashSecret(rand.Text())); !errors.Is(err, oauth.ErrNotFound) {
+					return err
+				}
+				return nil
+			},
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			expiredHash := oauth.HashSecret(rand.Text())
+			if err := store.InsertAuthorizationCode(t.Context(), expiredHash, newCode(time.Now().Add(-time.Second))); err != nil {
+				t.Fatalf("%s: insert expired: %v", testCase.name, err)
+			}
+			if remaining(expiredHash) != 1 {
+				t.Fatalf("%s: the expired code was not kept to begin with", testCase.name)
+			}
+			if err := testCase.next(t); err != nil {
+				t.Fatalf("%s: %v", testCase.name, err)
+			}
+			if count := remaining(expiredHash); count != 0 {
+				t.Errorf("%s: the expired code is still kept", testCase.name)
+			}
+		})
+	}
 }
 
 // A store not made to keep identities refuses one rather than drop it, and reads no sign-in.

@@ -369,6 +369,83 @@ func IdentityContract(t *testing.T, store oauth.Store, accountId string) {
 	})
 }
 
+// AccountlessContract runs a store that keeps accountless codes through what the authorization server
+// relies on of them: such a code is had once, still marked accountless, with whom it names and what
+// its ID token states; a code for an account is never taken for one; and no accountless request is
+// held. accountId is an account the store knows and that is active.
+func AccountlessContract(t *testing.T, store oauth.Store, accountId string) {
+	t.Helper()
+
+	now := time.Now().Truncate(time.Second)
+	run := rand.Text()
+	identity := &oauth.Identity{
+		Nonce:            "a-nonce",
+		EmailAddress:     "member@example.com",
+		MethodReferences: []string{"otp"},
+		AuthenticatedAt:  now.Add(-time.Minute),
+	}
+
+	t.Run("accountless contract", func(t *testing.T) {
+		testCases := []struct {
+			name            string
+			accountId       string
+			identity        *oauth.Identity
+			accountless     bool
+			wantAccountless bool
+		}{
+			{name: "an accountless code", accountId: "a-member", identity: identity, accountless: true, wantAccountless: true},
+			{name: "an identity code for an account", accountId: accountId, identity: identity},
+			{name: "a code for a resource", accountId: accountId},
+		}
+
+		for _, testCase := range testCases {
+			t.Run(testCase.name, func(t *testing.T) {
+				t.Parallel()
+
+				resource, scope := "", "openid email"
+				if testCase.identity == nil {
+					resource, scope = contractResource, contractScope
+				}
+				codeHash := oauth.HashSecret(run + testCase.name)
+				if err := store.InsertAuthorizationCode(t.Context(), codeHash, &oauth.AuthorizationCode{
+					AccountId: testCase.accountId, ClientId: contractClientId, RedirectUri: contractRedirectUri, CodeChallenge: contractCodeChallenge,
+					Resource: resource, Scope: scope, ExpiresAt: now.Add(time.Minute), Identity: testCase.identity.Clone(), Accountless: testCase.accountless,
+				}); err != nil {
+					t.Fatalf("%s: insert authorization code: %v", testCase.name, err)
+				}
+
+				code, err := store.PopAuthorizationCode(t.Context(), codeHash)
+				if err != nil || code == nil {
+					t.Fatalf("%s: pop authorization code: %v, %v", testCase.name, code, err)
+				}
+				if code.Accountless != testCase.wantAccountless || code.AccountId != testCase.accountId || code.ClientId != contractClientId ||
+					code.RedirectUri != contractRedirectUri || code.CodeChallenge != contractCodeChallenge || code.Resource != resource ||
+					code.Scope != scope || !code.ExpiresAt.Equal(now.Add(time.Minute)) {
+					t.Errorf("%s: popped %+v", testCase.name, code)
+				}
+				if !sameIdentity(code.Identity, testCase.identity) {
+					t.Errorf("%s: popped identity %+v, want %+v", testCase.name, code.Identity, testCase.identity)
+				}
+				if _, err := store.PopAuthorizationCode(t.Context(), codeHash); !errors.Is(err, oauth.ErrNotFound) {
+					t.Errorf("%s: popped again: %v, want ErrNotFound", testCase.name, err)
+				}
+			})
+		}
+
+		t.Run("an accountless request is not held", func(t *testing.T) {
+			t.Parallel()
+
+			_, err := store.InsertAuthorizationRequest(t.Context(), &oauth.AuthorizationRequest{
+				AccountId: "a-member", ClientId: contractClientId, RedirectUri: contractRedirectUri, CodeChallenge: contractCodeChallenge,
+				Scope: "openid", ExpiresAt: now.Add(5 * time.Minute), Identity: identity.Clone(), Accountless: true,
+			})
+			if !errors.Is(err, oauth.ErrAccountlessNotKept) {
+				t.Errorf("insert accountless request: %v, want ErrAccountlessNotKept", err)
+			}
+		})
+	})
+}
+
 // sameIdentity says whether the two state the same, their times compared as instants.
 func sameIdentity(got *oauth.Identity, want *oauth.Identity) bool {
 	if got == nil || want == nil {

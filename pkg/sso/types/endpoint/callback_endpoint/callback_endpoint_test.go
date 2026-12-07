@@ -896,3 +896,52 @@ func TestEndpoint_RecordsProviderMethods(t *testing.T) {
 		})
 	}
 }
+
+// A sign-in by an address with no account, answered by the service rather than refused, is handed the
+// address the flow sends the user back to, and the response is sent on there as a session's is.
+func TestEndpoint_UnknownAddressSignIn(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name        string
+		code        string
+		wantMethods []string
+	}{
+		{name: "methods stated", code: testing2.OauthStrongAuthenticationCode, wantMethods: []string{authentication_method.Sso, "pwd", "mfa"}},
+		{name: "none stated", code: testing2.OauthCode, wantMethods: []string{authentication_method.Sso}},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			recorder, err := testing2.NewUnknownAddressRecorder(sessionManager)
+			if err != nil {
+				t.Fatalf("%s: new unknown address recorder: %v", testCase.name, err)
+			}
+
+			runSignInThrough[*testing2.ProviderClaims](
+				t,
+				recorder.Manager,
+				oauthConfig,
+				testing2.CodeVerifier,
+				testCase.code,
+				&muxTesting.Args{
+					ExpectedStatusCode:     http.StatusSeeOther,
+					ExpectedHeaders:        [][2]string{{"Location", testing2.RedirectUrl}, {testing2.UnknownAddressSignInHeader, "answered"}},
+					ExpectedHeadersPresent: []string{"Set-Cookie"},
+				},
+			)
+
+			recorded := recorder.Recorded()
+			if len(recorded) != 1 || recorded[0] == nil {
+				t.Fatalf("%s: handed %+v, want one sign-in", testCase.name, recorded)
+			}
+			signIn := recorded[0]
+			if signIn.Method != authentication_method.Sso || signIn.EmailAddress != testing2.EmailAddress || signIn.ReturnUrl != testing2.RedirectUrl ||
+				len(signIn.IdTokenHash) == 0 || !slices.Equal(signIn.MethodReferences, testCase.wantMethods) {
+				t.Errorf("%s: handed %+v", testCase.name, signIn)
+			}
+		})
+	}
+}

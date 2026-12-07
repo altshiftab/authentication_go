@@ -464,3 +464,61 @@ func NewRecorder(base *session_manager.Manager) (*Recorder, error) {
 
 	return recorder, nil
 }
+
+// UnknownAddressSignInHeader is the header an UnknownAddressRecorder's manager answers a sign-in with,
+// in place of a session.
+const UnknownAddressSignInHeader = "X-Test-Unknown-Address-Sign-In"
+
+// UnknownAddressRecorder is a session manager that knows no account, and answers every sign-in
+// through session_manager_config.WithUnknownAddressSignIn, recording what it was handed.
+type UnknownAddressRecorder struct {
+	Manager *session_manager.Manager
+
+	mutex    sync.Mutex
+	recorded []*session_manager_config.SignIn
+}
+
+// Recorded is what the manager has been handed so far.
+func (r *UnknownAddressRecorder) Recorded() []*session_manager_config.SignIn {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+
+	return slices.Clone(r.recorded)
+}
+
+// NewUnknownAddressRecorder is a manager with the signer, database, issuer and domain of the one
+// SetUp made, that finds no account for any address and answers each sign-in with the header
+// UnknownAddressSignInHeader alone.
+func NewUnknownAddressRecorder(base *session_manager.Manager) (*UnknownAddressRecorder, error) {
+	if base == nil {
+		return nil, nil_error.New("session manager")
+	}
+
+	recorder := &UnknownAddressRecorder{}
+	manager, err := session_manager.New(
+		base.Signer,
+		base.Db,
+		base.Issuer,
+		base.CookieDomain,
+		session_manager_config.WithSelectEmailAddressAccount(
+			func(context.Context, string, *sql.DB) (*accountPkg.Account, error) {
+				return nil, sql.ErrNoRows
+			},
+		),
+		session_manager_config.WithUnknownAddressSignIn(
+			func(_ context.Context, signIn *session_manager_config.SignIn) (*muxRespnose.Response, *response_error.ResponseError) {
+				recorder.mutex.Lock()
+				recorder.recorded = append(recorder.recorded, signIn)
+				recorder.mutex.Unlock()
+
+				return &muxRespnose.Response{Headers: []*muxRespnose.HeaderEntry{{Name: UnknownAddressSignInHeader, Value: "answered"}}}, nil
+			},
+		),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("session manager new: %w", err)
+	}
+	recorder.Manager = manager
+
+	return recorder, nil
+}

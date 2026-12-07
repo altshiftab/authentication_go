@@ -89,6 +89,11 @@ func newId() string {
 }
 
 func (s *Store) InsertAuthorizationRequest(_ context.Context, request *oauth.AuthorizationRequest) (string, error) {
+	// As every store: an accountless request is answered at once, never held.
+	if request.Accountless {
+		return "", oauth.ErrAccountlessNotKept
+	}
+
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 

@@ -52,6 +52,27 @@ type OauthAuthorizationCode struct {
 	AuthenticatedAt  *time.Time `postgres:"authenticated_at,nullable"`
 }
 
+// OauthAccountlessAuthorizationCode is an authorization code of an identity request answered for
+// someone the service vouches for without an account of its own (see oauth.AuthorizationRequest's
+// Accountless), until it is redeemed, a minute at most. It is kept apart from OauthAuthorizationCode,
+// whose account is a reference, so that the one is never taken for the other. Subject is what the ID
+// token names them by. Only a store made to keep such codes writes or reads it (see
+// postgres_store_config.WithAccountless).
+type OauthAccountlessAuthorizationCode struct {
+	CodeHash      []byte     `postgres:"code_hash,primarykey"`
+	Subject       string     `postgres:"subject"`
+	ClientId      string     `postgres:"client_id"`
+	RedirectUri   string     `postgres:"redirect_uri"`
+	CodeChallenge string     `postgres:"code_challenge"`
+	Scope         string     `postgres:"scope"`
+	ExpiresAt     *time.Time `postgres:"expires_at"`
+
+	Nonce            string     `postgres:"nonce,nullable"`
+	EmailAddress     string     `postgres:"email_address,nullable"`
+	MethodReferences []string   `postgres:"method_references"`
+	AuthenticatedAt  *time.Time `postgres:"authenticated_at"`
+}
+
 // OauthGrant is a client's standing access to one resource on an account's behalf.
 type OauthGrant struct {
 	Id            string           `postgres:"id,primarykey,type:uuid,default:gen_random_uuid()"`

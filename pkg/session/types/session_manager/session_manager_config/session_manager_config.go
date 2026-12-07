@@ -11,6 +11,8 @@ import (
 	"github.com/altshiftab/authentication_go/pkg/session/types/endpoint/dbsc_refresh_endpoint/dbsc_refresh_endpoint_config"
 	"github.com/altshiftab/authentication_go/pkg/session/types/endpoint/dbsc_register_endpoint/dbsc_register_endpoint_config"
 	"github.com/altshiftab/authentication_go/pkg/session/types/session_cookie/session_cookie_config"
+	muxResponse "github.com/altshiftab/utils_go/pkg/http/mux/types/response"
+	"github.com/altshiftab/utils_go/pkg/http/mux/types/response_error"
 )
 
 var (
@@ -62,7 +64,37 @@ type Config struct {
 	// WithRecordAuthenticationDetails.
 	RecordAuthenticationDetails     bool
 	InsertAuthenticationWithDetails func(ctx context.Context, accountId string, idTokenHash []byte, expirationDuration time.Duration, metadata *authenticationPkg.ClientMetadata, details *authenticationPkg.Details, database *sql.DB) (*authenticationPkg.Authentication, error)
+
+	// UnknownAddressSignIn answers a sign-in by an address with no account; see
+	// WithUnknownAddressSignIn.
+	UnknownAddressSignIn UnknownAddressSignIn
 }
+
+// SignIn is a sign-in by an address the session manager finds no account for, as it hands it to
+// the function WithUnknownAddressSignIn gives it.
+type SignIn struct {
+	// Method is how the sign-in was made, as authentication_method names it.
+	Method string
+	// EmailAddress is the address it was made by, as the sign-in endpoint passed it.
+	EmailAddress string
+	// IdTokenHash is the hash of what proved it -- the identity provider's ID token, the magic
+	// link's nonce -- which the session manager records to refuse a second time. Whatever answers
+	// the sign-in has to refuse it a second time too.
+	IdTokenHash []byte
+	// MethodReferences are the methods it was made by, as "amr" names them: the method's own, then
+	// those the identity provider stated, in lower case, each once.
+	MethodReferences []string
+	// ReturnUrl is where the sign-in endpoint sends the user once it is answered, where the endpoint
+	// knows: the SSO callback and the magic link's validation do. The ID-token endpoint, whose page
+	// goes on by itself, does not, and it is empty.
+	ReturnUrl string
+}
+
+// UnknownAddressSignIn answers a sign-in by an address with no account, in place of the refusal the
+// session manager gives it otherwise. Its response is the sign-in endpoint's, which adds where to
+// go next as it does to a session's; a refusal is the endpoint's refusal. A locked account is not
+// unknown, and never reaches it.
+type UnknownAddressSignIn func(ctx context.Context, signIn *SignIn) (*muxResponse.Response, *response_error.ResponseError)
 
 type Option func(*Config)
 
@@ -200,5 +232,17 @@ func WithRecordAuthenticationDetails(recordAuthenticationDetails bool) Option {
 func WithInsertAuthenticationWithDetails(insertAuthenticationWithDetails func(ctx context.Context, accountId string, idTokenHash []byte, expirationDuration time.Duration, metadata *authenticationPkg.ClientMetadata, details *authenticationPkg.Details, database *sql.DB) (*authenticationPkg.Authentication, error)) Option {
 	return func(config *Config) {
 		config.InsertAuthenticationWithDetails = insertAuthenticationWithDetails
+	}
+}
+
+// WithUnknownAddressSignIn has a sign-in by an address with no account answered by the function,
+// rather than refused: a service that signs people in for others -- a central login vouching, to a
+// tenant's own login, for that tenant's members -- answers it with something of its own in place
+// of a session. Nothing is recorded of such a sign-in, no authentication and no session, so the
+// function is to keep it from being made twice (SignIn.IdTokenHash). Unset, the address is refused
+// as having no account.
+func WithUnknownAddressSignIn(unknownAddressSignIn UnknownAddressSignIn) Option {
+	return func(config *Config) {
+		config.UnknownAddressSignIn = unknownAddressSignIn
 	}
 }

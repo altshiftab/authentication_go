@@ -79,6 +79,23 @@ type Manager struct {
 	insertAuthentication            func(ctx context.Context, accountId string, idTokenHash []byte, expirationDuration time.Duration, metadata *authenticationPkg.ClientMetadata, database *sql.DB) (*authenticationPkg.Authentication, error)
 	insertAuthenticationWithDetails func(ctx context.Context, accountId string, idTokenHash []byte, expirationDuration time.Duration, metadata *authenticationPkg.ClientMetadata, details *authenticationPkg.Details, database *sql.DB) (*authenticationPkg.Authentication, error)
 	insertDbscChallenge             func(ctx context.Context, challenge string, authenticationId string, expirationDuration time.Duration, db *sql.DB) error
+	unknownAddressSignIn            session_manager_config.UnknownAddressSignIn
+}
+
+// returnUrlContextKey is where ContextWithReturnUrl keeps the address.
+type returnUrlContextKey struct{}
+
+// ContextWithReturnUrl is ctx carrying where the sign-in endpoint sends the user once CreateSession
+// has answered, for a sign-in by an address with no account to be answered knowing it; see
+// session_manager_config.SignIn.ReturnUrl.
+func ContextWithReturnUrl(ctx context.Context, returnUrl string) context.Context {
+	return context.WithValue(ctx, returnUrlContextKey{}, returnUrl)
+}
+
+// returnUrlFromContext is the address ContextWithReturnUrl put on ctx, or empty.
+func returnUrlFromContext(ctx context.Context) string {
+	returnUrl, _ := ctx.Value(returnUrlContextKey{}).(string)
+	return returnUrl
 }
 
 // ClientMetadataFromContext derives the client information persisted with an authentication from
@@ -200,6 +217,15 @@ func (m *Manager) CreateSession(
 	wrappedErr := altshiftErrors.New(fmt.Errorf("select email address account: %w", err))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
+			if m.unknownAddressSignIn != nil {
+				return m.unknownAddressSignIn(ctx, &session_manager_config.SignIn{
+					Method:           authMethod,
+					EmailAddress:     emailAddress,
+					IdTokenHash:      slices.Clone(idTokenHash),
+					MethodReferences: methodReferences(authMethod, providerMethodReferences),
+					ReturnUrl:        returnUrlFromContext(ctx),
+				})
+			}
 			return nil, &response_error.ResponseError{
 				ClientError: wrappedErr,
 				ProblemDetail: problem_detail.New(
@@ -981,5 +1007,6 @@ func New(
 		insertAuthentication:            config.InsertAuthentication,
 		insertAuthenticationWithDetails: config.InsertAuthenticationWithDetails,
 		insertDbscChallenge:             config.InsertDbscChallenge,
+		unknownAddressSignIn:            config.UnknownAddressSignIn,
 	}, nil
 }

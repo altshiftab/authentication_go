@@ -127,6 +127,11 @@ type AuthorizationRequest struct {
 	// Identity is what an identity request's ID token is to state; nil for a request for a
 	// resource.
 	Identity *Identity
+	// Accountless is an identity request answered for someone the service vouches for without an
+	// account of its own (see authorize_endpoint.SubjectResolver): AccountId is then what the ID
+	// token names them by, no account's id. Such a request is answered at once, never held for a
+	// consent page.
+	Accountless bool
 }
 
 // CodeLifetime is how long an authorization code is good for: the client redeems it as it arrives.
@@ -146,7 +151,16 @@ type AuthorizationCode struct {
 	// Identity is what the ID token the code is redeemed for states; nil for a code for a
 	// resource.
 	Identity *Identity
+	// Accountless is a code of an accountless identity request (see AuthorizationRequest): AccountId
+	// names no account, and the token endpoint looks for none when the code is redeemed. A store
+	// keeps the mark with the code, so that a code for an account is never taken for one without:
+	// whether an account by its id exists says nothing about which the code is.
+	Accountless bool
 }
+
+// ErrAccountlessNotKept is a store asked to keep an accountless code where it was not made to, or an
+// accountless request, which no store keeps: one is answered at once, never held for a consent page.
+var ErrAccountlessNotKept = errors.New("the store keeps no accountless codes")
 
 // Grant is a client's standing access to one resource on an account's behalf, which its refresh
 // tokens renew and revoking ends.
@@ -273,6 +287,10 @@ func IssueAuthorizationCode(ctx context.Context, store Store, request *Authoriza
 	if request == nil {
 		return "", altshiftErrors.NewWithTrace(nil_error.New("authorization request"))
 	}
+	// Someone without an account is vouched for in an ID token alone.
+	if request.Accountless && request.Identity == nil {
+		return "", altshiftErrors.NewWithTrace(nil_error.New("accountless request identity"))
+	}
 
 	code, err := NewSecret()
 	if err != nil {
@@ -288,6 +306,7 @@ func IssueAuthorizationCode(ctx context.Context, store Store, request *Authoriza
 		Scope:         request.Scope,
 		ExpiresAt:     now.Add(CodeLifetime),
 		Identity:      request.Identity.Clone(),
+		Accountless:   request.Accountless,
 	}); err != nil {
 		return "", altshiftErrors.New(fmt.Errorf("store insert authorization code: %w", err), request.ClientId)
 	}

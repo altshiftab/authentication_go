@@ -97,6 +97,7 @@ func Schema() (string, error) {
 		oauthFlow{},
 		oauth_authorization.OauthAuthorizationRequest{},
 		oauth_authorization.OauthAuthorizationCode{},
+		oauth_authorization.OauthAccountlessAuthorizationCode{},
 		oauth_authorization.OauthGrant{},
 		oauth_authorization.OauthRefreshToken{},
 	)

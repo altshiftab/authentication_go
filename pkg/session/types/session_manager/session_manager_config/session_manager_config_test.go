@@ -10,6 +10,8 @@ import (
 	accountPkg "github.com/altshiftab/authentication_go/pkg/database/types/account"
 	authenticationPkg "github.com/altshiftab/authentication_go/pkg/database/types/authentication"
 	"github.com/altshiftab/authentication_go/pkg/session/types/session_cookie/session_cookie_config"
+	muxResponse "github.com/altshiftab/utils_go/pkg/http/mux/types/response"
+	"github.com/altshiftab/utils_go/pkg/http/mux/types/response_error"
 )
 
 func TestNew(t *testing.T) {
@@ -109,6 +111,28 @@ func TestOptions(t *testing.T) {
 
 		if config := New(WithDbscAlgs([]string{"ES384"})); !slices.Equal(config.DbscAlgs, []string{"ES384"}) {
 			t.Errorf("dbsc algs: got %v", config.DbscAlgs)
+		}
+	})
+
+	t.Run("with unknown address sign-in", func(t *testing.T) {
+		t.Parallel()
+
+		if New().UnknownAddressSignIn != nil {
+			t.Error("unknown address sign-in set by default")
+		}
+		invoked := false
+		config := New(WithUnknownAddressSignIn(
+			func(_ context.Context, _ *SignIn) (*muxResponse.Response, *response_error.ResponseError) {
+				invoked = true
+				return nil, nil
+			},
+		))
+		if config.UnknownAddressSignIn == nil {
+			t.Fatal("unknown address sign-in not set")
+		}
+		_, _ = config.UnknownAddressSignIn(t.Context(), &SignIn{})
+		if !invoked {
+			t.Errorf("expected the configured function to be invoked")
 		}
 	})
 

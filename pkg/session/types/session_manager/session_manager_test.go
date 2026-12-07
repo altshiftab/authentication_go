@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -37,6 +38,8 @@ import (
 	"github.com/altshiftab/utils_go/pkg/http/mux/types/response"
 	"github.com/altshiftab/utils_go/pkg/http/mux/types/response_error"
 	altshiftHttpTypes "github.com/altshiftab/utils_go/pkg/http/types"
+	"github.com/altshiftab/utils_go/pkg/http/types/problem_detail"
+	"github.com/altshiftab/utils_go/pkg/http/types/problem_detail/problem_detail_config"
 	altshiftJws "github.com/altshiftab/utils_go/pkg/json/jose/jws"
 	"github.com/altshiftab/utils_go/pkg/json/jose/jwt/types/claim_strings"
 	"github.com/altshiftab/utils_go/pkg/json/jose/jwt/types/claims/registered_claims"
@@ -2179,6 +2182,129 @@ func TestManager_ClearingHeaders(t *testing.T) {
 				}
 				if !clearsSite(headers) || len(headers) != 1 {
 					t.Errorf("%s, %s: headers %+v, want the site's cookies cleared", testCase.name, label, headers)
+				}
+			}
+		})
+	}
+}
+
+// A sign-in by an address with no account is answered by the service's function where it gives one,
+// handed the sign-in as it was made, and refused as before where it does not; an account, locked or
+// not, and a fault finding one, never reach it.
+func TestManager_UnknownAddressSignIn(t *testing.T) {
+	t.Parallel()
+
+	signer := newTestSigner(t)
+	lockedAccount := newAccount()
+	lockedAccount.Locked = true
+	answer := &response.Response{Headers: []*response.HeaderEntry{{Name: "Set-Cookie", Value: "hand-off=a"}}}
+	refusal := &response_error.ResponseError{ProblemDetail: problem_detail.New(http.StatusForbidden, problem_detail_config.WithDetail("Not a member."))}
+
+	testCases := []struct {
+		name      string
+		stubs     *stubs
+		unset     bool
+		returnUrl string
+		hookError *response_error.ResponseError
+		// wantHanded is what the function is handed; nil where it is not to be called.
+		wantHanded *session_manager_config.SignIn
+		wantStatus int
+		wantDetail string
+		// wantAnswer is the function's answer passed on as it is.
+		wantAnswer bool
+		wantServer bool
+	}{
+		{
+			name: "no account", stubs: &stubs{selectErr: sql.ErrNoRows}, returnUrl: "https://login.example.test/oauth/authorize?client_id=a",
+			wantHanded: &session_manager_config.SignIn{
+				Method: authentication_method.Sso, EmailAddress: testEmail, IdTokenHash: []byte("hash"),
+				MethodReferences: []string{"ext", "mfa"}, ReturnUrl: "https://login.example.test/oauth/authorize?client_id=a",
+			},
+			wantAnswer: true,
+		},
+		{
+			name: "no account, and no return address", stubs: &stubs{selectErr: sql.ErrNoRows},
+			wantHanded: &session_manager_config.SignIn{
+				Method: authentication_method.Sso, EmailAddress: testEmail, IdTokenHash: []byte("hash"), MethodReferences: []string{"ext", "mfa"},
+			},
+			wantAnswer: true,
+		},
+		{
+			name: "no account, refused by the function", stubs: &stubs{selectErr: sql.ErrNoRows}, hookError: refusal,
+			wantHanded: &session_manager_config.SignIn{
+				Method: authentication_method.Sso, EmailAddress: testEmail, IdTokenHash: []byte("hash"), MethodReferences: []string{"ext", "mfa"},
+			},
+			wantStatus: http.StatusForbidden, wantDetail: "Not a member.",
+		},
+		{
+			name: "no account, and no function", stubs: &stubs{selectErr: sql.ErrNoRows}, unset: true,
+			wantStatus: http.StatusForbidden, wantDetail: "The email address is not associated with an account.",
+		},
+		{
+			name: "a locked account", stubs: &stubs{account: lockedAccount, authentication: newAuthentication()},
+			wantStatus: http.StatusForbidden, wantDetail: "The account is locked.",
+		},
+		{name: "a fault finding the account", stubs: &stubs{selectErr: errTestSelect}, wantServer: true},
+		{name: "an account", stubs: &stubs{account: newAccount(), authentication: newAuthentication()}},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			var handed []*session_manager_config.SignIn
+			var options []session_manager_config.Option
+			if !testCase.unset {
+				options = append(options, session_manager_config.WithUnknownAddressSignIn(
+					func(_ context.Context, signIn *session_manager_config.SignIn) (*response.Response, *response_error.ResponseError) {
+						handed = append(handed, signIn)
+						if testCase.hookError != nil {
+							return nil, testCase.hookError
+						}
+						return answer, nil
+					},
+				))
+			}
+			m := newManager(t, signer, testCase.stubs, options...)
+			t.Cleanup(func() { _ = m.Db.Close() })
+
+			ctx := t.Context()
+			if testCase.returnUrl != "" {
+				ctx = ContextWithReturnUrl(ctx, testCase.returnUrl)
+			}
+			idTokenHash := []byte("hash")
+			got, responseError := m.CreateSession(ctx, authentication_method.Sso, testEmail, idTokenHash, "MFA")
+			// What the function was handed is its own, whatever the caller does with its slice after.
+			idTokenHash[0] = 'X'
+
+			if testCase.wantHanded == nil {
+				if len(handed) != 0 {
+					t.Errorf("%s: the function was handed %+v", testCase.name, handed)
+				}
+			} else if len(handed) != 1 || handed[0] == nil || !reflect.DeepEqual(handed[0], testCase.wantHanded) {
+				t.Errorf("%s: handed %+v, want %+v", testCase.name, handed, testCase.wantHanded)
+			}
+			if testCase.wantHanded != nil && testCase.stubs.insertedAuth != 0 {
+				t.Errorf("%s: an authentication was inserted", testCase.name)
+			}
+
+			switch {
+			case testCase.wantServer:
+				if responseError == nil || responseError.ServerError == nil {
+					t.Errorf("%s: %+v, %+v, want a server error", testCase.name, got, responseError)
+				}
+			case testCase.wantStatus != 0:
+				if responseError == nil || responseError.ProblemDetail == nil || responseError.ProblemDetail.Status != testCase.wantStatus ||
+					responseError.ProblemDetail.Detail != testCase.wantDetail {
+					t.Errorf("%s: %+v, want %d %q", testCase.name, responseError, testCase.wantStatus, testCase.wantDetail)
+				}
+			case testCase.wantAnswer:
+				if responseError != nil || got != answer {
+					t.Errorf("%s: %+v, %+v, want the function's answer", testCase.name, got, responseError)
+				}
+			default:
+				if responseError != nil || got == nil || got == answer || testCase.stubs.insertedAuth != 1 {
+					t.Errorf("%s: %+v, %+v, want a session", testCase.name, got, responseError)
 				}
 			}
 		})

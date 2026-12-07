@@ -25,3 +25,12 @@ func TestIdentityContract(t *testing.T) {
 
 	IdentityContract(t, memory_store.New("an-account"), "an-account")
 }
+
+// The accountless contract holds of the memory store too.
+//
+//nolint:tparallel // As above.
+func TestAccountlessContract(t *testing.T) {
+	t.Parallel()
+
+	AccountlessContract(t, memory_store.New("an-account"), "an-account")
+}

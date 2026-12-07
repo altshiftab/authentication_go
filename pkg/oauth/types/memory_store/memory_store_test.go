@@ -27,6 +27,13 @@ func TestStore_IdentityContract(t *testing.T) {
 	oauthTesting.IdentityContract(t, New(accountId), accountId)
 }
 
+//nolint:tparallel // As above.
+func TestStore_AccountlessContract(t *testing.T) {
+	t.Parallel()
+
+	oauthTesting.AccountlessContract(t, New(accountId), accountId)
+}
+
 func TestStore_ActiveAuthentication(t *testing.T) {
 	t.Parallel()
 

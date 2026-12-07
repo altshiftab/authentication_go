@@ -212,6 +212,11 @@ func (e *Endpoint) redeemCode(ctx context.Context, server *issuer, form url.Valu
 	if authorizationCode.Identity != nil {
 		return e.redeemIdentity(ctx, server, form, authorizationCode, now)
 	}
+	// Someone without an account is vouched for in an ID token alone; a store that kept such a code
+	// without its identity is not to be had into granting access on an account's behalf.
+	if authorizationCode.Accountless {
+		return nil, &response_error.ResponseError{ServerError: altshiftErrors.NewWithTrace(nil_error.New("accountless code identity"))}
+	}
 	if resource := form.Get("resource"); resource != "" && resource != authorizationCode.Resource {
 		return e.refuse(ctx, http.StatusBadRequest, "invalid_target", "The resource is not the one the code was issued for.")
 	}
@@ -269,12 +274,16 @@ func (e *Endpoint) redeemIdentity(
 		return e.refuse(ctx, http.StatusBadRequest, "invalid_target", "The code is for an ID token, not for a resource.")
 	}
 
-	active, err := server.store.AccountActive(ctx, authorizationCode.AccountId)
-	if err != nil {
-		return nil, &response_error.ResponseError{ServerError: altshiftErrors.New(fmt.Errorf("store account active: %w", err))}
-	}
-	if !active {
-		return e.refuse(ctx, http.StatusBadRequest, errorInvalidGrant, accountInactiveDescription)
+	// A code issued for someone without an account names none to look for: the store marked it so
+	// when it was issued, and only that mark, never an account found missing, lets it past.
+	if !authorizationCode.Accountless {
+		active, err := server.store.AccountActive(ctx, authorizationCode.AccountId)
+		if err != nil {
+			return nil, &response_error.ResponseError{ServerError: altshiftErrors.New(fmt.Errorf("store account active: %w", err))}
+		}
+		if !active {
+			return e.refuse(ctx, http.StatusBadRequest, errorInvalidGrant, accountInactiveDescription)
+		}
 	}
 
 	identity := authorizationCode.Identity

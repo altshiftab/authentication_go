@@ -4,7 +4,8 @@
 // Made with postgres_store_config.WithIdentity, it keeps identity requests and their codes too, and
 // is the identity store the authorize endpoint reads a session's sign-in from. Without it, it reads
 // and writes only the columns it did before identities were kept, so that a schema without theirs
-// keeps working.
+// keeps working. Made with postgres_store_config.WithAccountless, it keeps the codes of identity
+// requests answered for someone without an account, in a table of their own.
 package postgres_store
 
 import (
@@ -37,6 +38,11 @@ const (
 	insertCodeWithIdentityQuery    = `INSERT INTO oauth_authorization_code (code_hash, account, client_id, redirect_uri, code_challenge, resource, scope, expires_at, nonce, email_address, method_references, authenticated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULLIF($9, ''), NULLIF($10, ''), $11, $12);`
 	popCodeWithIdentityQuery       = `DELETE FROM oauth_authorization_code WHERE code_hash = $1 RETURNING account, client_id, redirect_uri, code_challenge, resource, scope, expires_at, COALESCE(nonce, ''), COALESCE(email_address, ''), method_references, authenticated_at;`
 
+	// The queries of a store that keeps accountless codes, in their own table.
+	deleteExpiredAccountlessCodesQuery = `DELETE FROM oauth_accountless_authorization_code WHERE expires_at < now();`
+	insertAccountlessCodeQuery         = `INSERT INTO oauth_accountless_authorization_code (code_hash, subject, client_id, redirect_uri, code_challenge, scope, expires_at, nonce, email_address, method_references, authenticated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, NULLIF($8, ''), NULLIF($9, ''), $10, $11);`
+	popAccountlessCodeQuery            = `DELETE FROM oauth_accountless_authorization_code WHERE code_hash = $1 RETURNING subject, client_id, redirect_uri, code_challenge, scope, expires_at, COALESCE(nonce, ''), COALESCE(email_address, ''), method_references, authenticated_at;`
+
 	// selectActiveAuthenticationQuery is a sign-in neither ended nor expired, of an account not
 	// locked, with the account's address as it is now.
 	selectActiveAuthenticationQuery = `SELECT COALESCE(au.email_address, ''), a.email_address, au.method_references, au.created_at FROM authentication au JOIN account a ON a.id = au.account WHERE au.id = $1 AND au.account = $2 AND NOT au.ended AND au.expires_at > now() AND NOT a.locked;`
@@ -53,8 +59,9 @@ const (
 )
 
 type Store struct {
-	db       *sql.DB
-	identity bool
+	db          *sql.DB
+	identity    bool
+	accountless bool
 }
 
 var (
@@ -67,7 +74,7 @@ func New(db *sql.DB, options ...postgres_store_config.Option) (*Store, error) {
 		return nil, altshiftErrors.NewWithTrace(nil_error.New("sql db"))
 	}
 	config := postgres_store_config.New(options...)
-	return &Store{db: db, identity: config.Identity}, nil
+	return &Store{db: db, identity: config.Identity, accountless: config.Accountless}, nil
 }
 
 // identityColumns are the values of an identity's four columns, all null for none.
@@ -145,6 +152,9 @@ func (s *Store) InsertAuthorizationRequest(ctx context.Context, request *oauth.A
 	if request.AccountId == "" {
 		return "", altshiftErrors.NewWithTrace(empty_error.New("account id"))
 	}
+	if request.Accountless {
+		return "", altshiftErrors.NewWithTrace(oauth.ErrAccountlessNotKept)
+	}
 	if request.Identity != nil && !s.identity {
 		return "", altshiftErrors.NewWithTrace(oauth.ErrIdentityNotKept)
 	}
@@ -212,6 +222,9 @@ func (s *Store) InsertAuthorizationCode(ctx context.Context, codeHash []byte, co
 	if code == nil {
 		return altshiftErrors.NewWithTrace(nil_error.New("authorization code"))
 	}
+	if code.Accountless {
+		return s.insertAccountlessCode(ctx, codeHash, code)
+	}
 	if code.Identity != nil && !s.identity {
 		return altshiftErrors.NewWithTrace(oauth.ErrIdentityNotKept)
 	}
@@ -237,9 +250,79 @@ func (s *Store) InsertAuthorizationCode(ctx context.Context, codeHash []byte, co
 	return nil
 }
 
+// insertAccountlessCode keeps an accountless code in its own table, clearing the expired on the way:
+// nothing else clears them, and each holds the address of someone the service keeps nothing else of.
+func (s *Store) insertAccountlessCode(ctx context.Context, codeHash []byte, code *oauth.AuthorizationCode) error {
+	if !s.accountless {
+		return altshiftErrors.NewWithTrace(oauth.ErrAccountlessNotKept)
+	}
+	if code.AccountId == "" {
+		return altshiftErrors.NewWithTrace(empty_error.New("subject"))
+	}
+	// Someone without an account is vouched for in an ID token alone.
+	if code.Identity == nil {
+		return altshiftErrors.NewWithTrace(nil_error.New("accountless code identity"))
+	}
+	if code.Resource != "" {
+		return altshiftErrors.NewWithTrace(fmt.Errorf("%w: an accountless code for a resource", oauth.ErrAccountlessNotKept))
+	}
+	nonce, emailAddress, methodReferences, authenticatedAt, err := identityColumns(code.Identity)
+	if err != nil {
+		return err
+	}
+	if len(methodReferences) == 0 {
+		return altshiftErrors.NewWithTrace(empty_error.New("accountless code method references"))
+	}
+
+	if _, err := s.db.ExecContext(ctx, deleteExpiredAccountlessCodesQuery); err != nil {
+		return altshiftErrors.NewWithTrace(fmt.Errorf("sql exec (delete expired accountless codes): %w", err))
+	}
+	if _, err := s.db.ExecContext(
+		ctx, insertAccountlessCodeQuery,
+		codeHash, code.AccountId, code.ClientId, code.RedirectUri, code.CodeChallenge, code.Scope, code.ExpiresAt,
+		nonce, emailAddress, methodReferences, authenticatedAt,
+	); err != nil {
+		return altshiftErrors.NewWithTrace(fmt.Errorf("sql exec (insert accountless code): %w", err))
+	}
+
+	return nil
+}
+
+// popAccountlessCode is the accountless code by its hash, removed, or ErrNotFound. The expired are
+// cleared on the way, as on insertion: a code is redeemed as it arrives, and one that never was
+// would otherwise wait for the next.
+func (s *Store) popAccountlessCode(ctx context.Context, codeHash []byte) (*oauth.AuthorizationCode, error) {
+	if _, err := s.db.ExecContext(ctx, deleteExpiredAccountlessCodesQuery); err != nil {
+		return nil, altshiftErrors.NewWithTrace(fmt.Errorf("sql exec (delete expired accountless codes): %w", err))
+	}
+
+	code := &oauth.AuthorizationCode{Accountless: true}
+	var scanned identityScan
+	err := s.db.QueryRowContext(ctx, popAccountlessCodeQuery, codeHash).Scan(append(
+		[]any{&code.AccountId, &code.ClientId, &code.RedirectUri, &code.CodeChallenge, &code.Scope, &code.ExpiresAt},
+		scanned.targets()...,
+	)...)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, oauth.ErrNotFound
+	}
+	if err != nil {
+		return nil, altshiftErrors.NewWithTrace(fmt.Errorf("sql query row (pop accountless code): %w", err))
+	}
+	code.Identity = scanned.identity()
+
+	return code, nil
+}
+
 func (s *Store) PopAuthorizationCode(ctx context.Context, codeHash []byte) (*oauth.AuthorizationCode, error) {
 	if len(codeHash) == 0 {
 		return nil, altshiftErrors.NewWithTrace(empty_error.New("code hash"))
+	}
+
+	if s.accountless {
+		code, err := s.popAccountlessCode(ctx, codeHash)
+		if !errors.Is(err, oauth.ErrNotFound) {
+			return code, err
+		}
 	}
 
 	code := &oauth.AuthorizationCode{}

@@ -1,6 +1,7 @@
 package authorize_endpoint
 
 import (
+	"context"
 	"net/http"
 	"testing"
 
@@ -30,6 +31,7 @@ func TestEndpoint_Initialize(t *testing.T) {
 		store      oauth.Store
 		resources  []*oauth.Resource
 		identities oauth.IdentityStore
+		subjects   SubjectResolver
 		wantErr    bool
 	}{
 		{name: "complete", authorizer: authorizer, issuer: "https://i", clients: clients, store: store, resources: resources},
@@ -40,6 +42,9 @@ func TestEndpoint_Initialize(t *testing.T) {
 		{name: "no resources", authorizer: authorizer, issuer: "https://i", clients: clients, store: store, wantErr: true},
 		// A server of identities alone.
 		{name: "no resources, but identities", authorizer: authorizer, issuer: "https://i", clients: clients, store: store, identities: store},
+		// The resolver answers some identity requests; the sessions answer the rest.
+		{name: "subjects and identities", authorizer: authorizer, issuer: "https://i", clients: clients, store: store, identities: store, subjects: noSubjects{}},
+		{name: "subjects without identities", authorizer: authorizer, issuer: "https://i", clients: clients, store: store, resources: resources, subjects: noSubjects{}, wantErr: true},
 	}
 
 	for _, testCase := range testCases {
@@ -50,6 +55,9 @@ func TestEndpoint_Initialize(t *testing.T) {
 			if testCase.identities != nil {
 				endpoint.Identities = testCase.identities
 			}
+			if testCase.subjects != nil {
+				endpoint.Subjects = testCase.subjects
+			}
 			err := endpoint.Initialize(testCase.authorizer, testCase.issuer, testCase.clients, testCase.store, testCase.resources)
 			if (err != nil) != testCase.wantErr {
 				t.Errorf("%s: err %v, want an error %t", testCase.name, err, testCase.wantErr)
@@ -59,6 +67,13 @@ func TestEndpoint_Initialize(t *testing.T) {
 			}
 		})
 	}
+}
+
+// noSubjects is a resolver that knows of no one.
+type noSubjects struct{}
+
+func (noSubjects) Subject(context.Context, *http.Request, *client.Client, *UrlInput) (*Subject, error) {
+	return nil, nil
 }
 
 func TestSkipsConsent(t *testing.T) {

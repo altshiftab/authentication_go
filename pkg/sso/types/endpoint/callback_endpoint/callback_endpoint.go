@@ -720,7 +720,7 @@ func (e *Endpoint[T]) Initialize(
 		idTokenHash := sha256.Sum256([]byte(idToken))
 
 		response, responseError := sessionManager.CreateSession(
-			ctx,
+			session_manager.ContextWithReturnUrl(ctx, oauthFlow.RedirectUrl),
 			authentication_method.Sso,
 			strings.ToLower(emailAddress),
 			idTokenHash[:],

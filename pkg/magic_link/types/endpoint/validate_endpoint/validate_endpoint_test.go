@@ -6,11 +6,14 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
 	magicLinkTesting "github.com/altshiftab/authentication_go/pkg/magic_link/testing"
+	"github.com/altshiftab/authentication_go/pkg/session/types/authentication_method"
 	"github.com/altshiftab/authentication_go/pkg/session/types/session_manager"
+	ssoTesting "github.com/altshiftab/authentication_go/pkg/sso/testing"
 	muxPkg "github.com/altshiftab/utils_go/pkg/http/mux"
 	muxTesting "github.com/altshiftab/utils_go/pkg/http/mux/testing"
 	"github.com/altshiftab/utils_go/pkg/http/types/problem_detail"
@@ -333,6 +336,69 @@ func TestEndpoint_Initialize(t *testing.T) {
 			err := endpoint.Initialize(verifierArg, sessionArg, redirectArg)
 			if (err != nil) != tt.wantErr {
 				t.Errorf("Initialize() error = %v, wantErr = %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+// A link for an address with no account, answered by the service rather than refused, is handed the
+// address the link sends the user on to, and the response is sent on there as a session's is.
+func TestEndpoint_UnknownAddressSignIn(t *testing.T) {
+	t.Parallel()
+
+	const overrideUrl = "https://example.com/elsewhere"
+
+	testCases := []struct {
+		name     string
+		redirect string
+		want     string
+	}{
+		{name: "the default", want: magicLinkTesting.RedirectUrl},
+		{name: "the link's own", redirect: overrideUrl, want: overrideUrl},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			recorder, err := ssoTesting.NewUnknownAddressRecorder(sessionManager)
+			if err != nil {
+				t.Fatalf("%s: new unknown address recorder: %v", testCase.name, err)
+			}
+			testEndpoint := New()
+			if err := testEndpoint.Initialize(signer, recorder.Manager, redirectUrl); err != nil {
+				t.Fatalf("%s: initialize: %v", testCase.name, err)
+			}
+			mux := &muxPkg.Mux{}
+			mux.Add(testEndpoint.Endpoint.Endpoint)
+			httpServer := httptest.NewServer(mux)
+			defer httpServer.Close()
+
+			payload := defaultPayload(magicLinkTesting.ValidEmail, "unknown-address-nonce")
+			if testCase.redirect != "" {
+				payload["redirect"] = testCase.redirect
+			}
+			path := testEndpoint.Path + "?" + url.Values{"token": {mintToken(t, payload)}}.Encode()
+
+			muxTesting.TestArgs(
+				t,
+				&muxTesting.Args{
+					Method:             http.MethodPost,
+					Path:               path,
+					ExpectedStatusCode: http.StatusSeeOther,
+					ExpectedHeaders:    [][2]string{{"Location", testCase.want}, {ssoTesting.UnknownAddressSignInHeader, "answered"}},
+				},
+				httpServer.URL,
+			)
+
+			recorded := recorder.Recorded()
+			if len(recorded) != 1 || recorded[0] == nil {
+				t.Fatalf("%s: handed %+v, want one sign-in", testCase.name, recorded)
+			}
+			signIn := recorded[0]
+			if signIn.Method != authentication_method.MagicLink || signIn.EmailAddress != magicLinkTesting.ValidEmail || signIn.ReturnUrl != testCase.want ||
+				len(signIn.IdTokenHash) == 0 || !slices.Equal(signIn.MethodReferences, []string{authentication_method.MagicLink}) {
+				t.Errorf("%s: handed %+v", testCase.name, signIn)
 			}
 		})
 	}
