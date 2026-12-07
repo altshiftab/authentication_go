@@ -16,9 +16,11 @@
 // rather than access to a resource, and names none. Only a client registered for it
 // (client.Client.Identity) may make one, at an endpoint given an identity store (Endpoint.Identities)
 // to read the session's sign-in from. The ID token states what the session manager recorded of the
-// sign-in, so a session whose sign-in was recorded without its details -- one made before they were
-// recorded -- or whose account's address has changed since is refused with login_required: the user
-// signs in again, and the new session's sign-in is recorded.
+// sign-in, so a session that cannot vouch for its holder -- its sign-in recorded without its details,
+// made before they were recorded; ended; or made under an address the account no longer has -- is
+// sent to sign in again where the endpoint is given where (Endpoint.SignInUrl), and comes back here
+// with a session whose sign-in is recorded. Otherwise, or where the sign-in is a minute old and still
+// cannot vouch, the request is refused with login_required.
 package authorize_endpoint
 
 import (
@@ -32,6 +34,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/altshiftab/authentication_go/pkg/log_masking"
 	"github.com/altshiftab/authentication_go/pkg/oauth"
@@ -49,6 +53,7 @@ import (
 	"github.com/altshiftab/utils_go/pkg/http/mux/types/request_parser/adapter"
 	"github.com/altshiftab/utils_go/pkg/http/mux/types/request_parser/query_extractor"
 	"github.com/altshiftab/utils_go/pkg/http/mux/types/request_parser/query_extractor/query_extractor_config"
+	"github.com/altshiftab/utils_go/pkg/http/mux/types/request_parser/redirector/redirector_config"
 	muxResponse "github.com/altshiftab/utils_go/pkg/http/mux/types/response"
 	"github.com/altshiftab/utils_go/pkg/http/mux/types/response_error"
 	muxUtils "github.com/altshiftab/utils_go/pkg/http/mux/utils"
@@ -67,6 +72,13 @@ const (
 	// MaxNonceLength is the longest nonce an identity request may carry: a nonce is a value the
 	// client checks, not a place to keep data, and it is held until the code is redeemed.
 	MaxNonceLength = 512
+	// FreshSignIn is how recent a sign-in is that is taken to be one the endpoint sent the user to
+	// make: one that still cannot vouch for its holder records nothing, and is refused rather than
+	// made again.
+	FreshSignIn = time.Minute
+
+	// locationHeaderName is where a redirect is sent.
+	locationHeaderName = "Location"
 
 	// errorInvalidScope is the error for a scope the client may not have (RFC 6749 section 4.1.2.1).
 	errorInvalidScope = "invalid_scope"
@@ -101,7 +113,13 @@ type Endpoint struct {
 	// Identities is where the endpoint reads a session's sign-in from for an identity request; nil
 	// refuses every identity request. Set it before Initialize.
 	Identities oauth.IdentityStore
-	now        func() time.Time
+	// SignInUrl, where set, is where an identity request whose session cannot vouch for its holder
+	// is sent to sign in again, with the request's own URL in its "redirect" parameter, as the
+	// authorizer sends someone with no session. The sign-in there must make a new session even for
+	// someone who has one. Unset, such a request is refused with login_required. Set it before
+	// Initialize.
+	SignInUrl *url.URL
+	now       func() time.Time
 
 	// Log is what the endpoint's audit lines carry beside their own fields; see New.
 	Log *log_options.Config
@@ -207,6 +225,9 @@ func (e *Endpoint) Initialize(
 				return nil, &response_error.ResponseError{ServerError: err}
 			}
 			if denial != nil {
+				if denial.signInAgain && e.SignInUrl != nil {
+					return e.sendToSignIn(ctx, issuer, request.URL.RawQuery, input.ClientId)
+				}
 				return refuse(denial.errorCode, denial.description)
 			}
 		} else {
@@ -291,6 +312,47 @@ func (e *Endpoint) Initialize(
 type refusal struct {
 	errorCode   string
 	description string
+	// signInAgain is a refusal that signing in again would answer.
+	signInAgain bool
+}
+
+// sendToSignIn sends the user to sign in again, to come back to the request.
+func (e *Endpoint) sendToSignIn(ctx context.Context, issuer string, rawQuery string, clientId string) (*muxResponse.Response, *response_error.ResponseError) {
+	if e.SignInUrl == nil {
+		return nil, &response_error.ResponseError{ServerError: altshiftErrors.NewWithTrace(nil_error.New("sign in url"))}
+	}
+
+	// Back to this endpoint where the metadata names it, at the issuer, with the request as it came.
+	issuerUrl, err := url.Parse(issuer)
+	if err != nil || issuerUrl == nil {
+		return nil, &response_error.ResponseError{ServerError: altshiftErrors.NewWithTrace(fmt.Errorf("url parse (issuer): %w", err), issuer)}
+	}
+	back := issuerUrl.JoinPath(e.Path)
+	back.RawQuery = rawQuery
+
+	signIn := *e.SignInUrl
+	query := signIn.Query()
+	query.Set(redirector_config.DefaultParameterName, back.String())
+	signIn.RawQuery = query.Encode()
+
+	slog.InfoContext(ctx, "An OAuth identity request was sent to sign in again.", e.Log.Attrs(
+		e.Log.Event([]string{log_options.CategoryAuthentication}, []string{log_options.TypeStart}, "oauth_authorization", log_options.OutcomeFailure, ""),
+		slog.Group("oauth", slog.String("error", "login_required"), slog.String("client_id", clientId), slog.Bool("sign_in_again", true)),
+	)...)
+
+	return &muxResponse.Response{
+		StatusCode: http.StatusSeeOther,
+		Headers: []*muxResponse.HeaderEntry{
+			{Name: locationHeaderName, Value: signIn.String()},
+			{Name: "Cache-Control", Value: "no-store", Overwrite: true},
+		},
+	}, nil
+}
+
+// isText says whether the value is text a client may send: valid UTF-8 without control characters,
+// which neither a database column nor a JSON string takes as they are.
+func isText(value string) bool {
+	return utf8.ValidString(value) && !strings.ContainsFunc(value, unicode.IsControl)
 }
 
 // identity is what an identity request's ID token is to state, and the account's address, which
@@ -313,26 +375,29 @@ func (e *Endpoint) identity(
 	}
 
 	if utils.IsNil(e.Identities) {
-		return nil, "", &refusal{errorInvalidScope, "This server tells no application who its users are."}, nil
+		return nil, "", &refusal{errorCode: errorInvalidScope, description: "This server tells no application who its users are."}, nil
 	}
 	// A client registered for it beforehand alone; a self-registered client is held to that even
 	// where something gave it the field.
 	if !resolved.Identity || resolved.SelfRegistered {
-		return nil, "", &refusal{errorInvalidScope, "The application may not ask who the user is."}, nil
+		return nil, "", &refusal{errorCode: errorInvalidScope, description: "The application may not ask who the user is."}, nil
 	}
 	if input.Resource != "" {
-		return nil, "", &refusal{"invalid_target", "A request with the scope openid names no resource."}, nil
+		return nil, "", &refusal{errorCode: "invalid_target", description: "A request with the scope openid names no resource."}, nil
 	}
 	for _, scope := range scopes {
 		if scope != oauth.ScopeOpenId && scope != oauth.ScopeEmail {
-			return nil, "", &refusal{errorInvalidScope, "Only the scope email may be asked beside openid."}, nil
+			return nil, "", &refusal{errorCode: errorInvalidScope, description: "Only the scope email may be asked beside openid."}, nil
 		}
 	}
 	if len(input.Nonce) > MaxNonceLength {
-		return nil, "", &refusal{"invalid_request", "The nonce is too long."}, nil
+		return nil, "", &refusal{errorCode: "invalid_request", description: "The nonce is too long."}, nil
+	}
+	if !isText(input.Nonce) {
+		return nil, "", &refusal{errorCode: "invalid_request", description: "The nonce is not text."}, nil
 	}
 
-	signInAgain := &refusal{"login_required", "The user must sign in again."}
+	signInAgain := &refusal{errorCode: "login_required", description: "The user must sign in again.", signInAgain: true}
 	if sessionToken.AuthenticationId == "" {
 		return nil, "", signInAgain, nil
 	}
@@ -349,15 +414,19 @@ func (e *Endpoint) identity(
 	if authentication == nil {
 		return nil, "", nil, altshiftErrors.NewWithTrace(nil_error.New("authentication"))
 	}
+	if authentication.AuthenticatedAt.IsZero() {
+		return nil, "", nil, altshiftErrors.NewWithTrace(empty_error.New("authenticated at"))
+	}
 	// A sign-in recorded without its details states nothing to vouch for, and one made under an
-	// address the account no longer has vouches for an address that is no longer the account's.
+	// address the account no longer has vouches for an address that is no longer the account's. A
+	// fresh one is the sign-in the user was sent to make, and the service records nothing of it.
 	if authentication.EmailAddress == "" ||
 		len(authentication.MethodReferences) == 0 ||
 		!strings.EqualFold(authentication.EmailAddress, authentication.AccountEmailAddress) {
+		if e.now().Sub(authentication.AuthenticatedAt) < FreshSignIn {
+			return nil, "", &refusal{errorCode: "login_required", description: "The user's sign-in cannot be vouched for."}, nil
+		}
 		return nil, "", signInAgain, nil
-	}
-	if authentication.AuthenticatedAt.IsZero() {
-		return nil, "", nil, altshiftErrors.NewWithTrace(empty_error.New("authenticated at"))
 	}
 
 	identity := &oauth.Identity{
@@ -428,7 +497,7 @@ func redirect(redirectUri string, issuer string, parameters map[string]string) (
 	return &muxResponse.Response{
 		StatusCode: http.StatusSeeOther,
 		Headers: []*muxResponse.HeaderEntry{
-			{Name: "Location", Value: location},
+			{Name: locationHeaderName, Value: location},
 			{Name: "Cache-Control", Value: "no-store", Overwrite: true},
 		},
 	}, nil
@@ -449,7 +518,7 @@ func (e *Endpoint) MaskedBodyFields() (*log_masking.BodyFields, error) {
 // MaskedHeaders is the response's Location, which carries the authorization code to a client the
 // user is not asked about.
 func (e *Endpoint) MaskedHeaders() []*http_context_extractor_config.MaskedHeader {
-	return []*http_context_extractor_config.MaskedHeader{{Url: &schema.Url{Path: e.Path}, Headers: []string{"Location"}}}
+	return []*http_context_extractor_config.MaskedHeader{{Url: &schema.Url{Path: e.Path}, Headers: []string{locationHeaderName}}}
 }
 
 // New makes the endpoint. Its options are log_options' own, there being nothing else about the

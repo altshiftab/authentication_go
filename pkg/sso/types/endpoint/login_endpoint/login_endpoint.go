@@ -18,10 +18,12 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/altshiftab/authentication_go/pkg/database/types/oauth_flow"
@@ -49,6 +51,10 @@ import (
 	altshiftOauth2Config "github.com/altshiftab/utils_go/pkg/oauth2/types/config"
 	altshiftReflect "github.com/altshiftab/utils_go/pkg/reflect"
 )
+
+// ErrNotHostName is an allowed redirect host that is not a host name alone: one with a port, a
+// scheme or a path, which no URL's host is compared as.
+var ErrNotHostName = errors.New("not a host name")
 
 func makeCodeVerifier() (string, error) {
 	challenge := make([]byte, 96)
@@ -85,6 +91,9 @@ type Endpoint struct {
 	// AllowedRedirectHosts, where set, are the only hosts the browser may be sent to once signed
 	// in, in place of every host of the domain the endpoint is initialized with.
 	AllowedRedirectHosts []string
+	// RestrictRedirectHosts has Initialize refuse an endpoint naming no AllowedRedirectHosts, rather
+	// than take it to allow every host of the domain.
+	RestrictRedirectHosts bool
 
 	makeState        func() (string, error)
 	makeCodeVerifier func() (string, error)
@@ -113,11 +122,22 @@ func (e *Endpoint) Initialize(domain string, oauthConfig *altshiftOauth2Config.C
 	// The allower admits a URL whose host is of an allowed registered domain or is an allowed host,
 	// so the hosts replace the domain rather than join it.
 	allowedRedirects := url_allower_config.WithAllowedRegisteredDomains([]string{domain})
+	if e.RestrictRedirectHosts && len(e.AllowedRedirectHosts) == 0 {
+		return altshiftErrors.NewWithTrace(empty_error.New("allowed redirect hosts"))
+	}
 	if len(e.AllowedRedirectHosts) > 0 {
-		if slices.Contains(e.AllowedRedirectHosts, "") {
-			return altshiftErrors.NewWithTrace(empty_error.New("allowed redirect host"))
+		// The allower compares a URL's host lower-cased and without its port, so a host is named so.
+		hosts := make([]string, 0, len(e.AllowedRedirectHosts))
+		for _, host := range e.AllowedRedirectHosts {
+			if host == "" {
+				return altshiftErrors.NewWithTrace(empty_error.New("allowed redirect host"))
+			}
+			if strings.ContainsAny(host, ":/?#@[] \t") {
+				return altshiftErrors.NewWithTrace(fmt.Errorf("%w: %q", ErrNotHostName, host))
+			}
+			hosts = append(hosts, strings.ToLower(host))
 		}
-		allowedRedirects = url_allower_config.WithAllowedDomains(slices.Clone(e.AllowedRedirectHosts))
+		allowedRedirects = url_allower_config.WithAllowedDomains(hosts)
 	}
 
 	e.UrlParser = adapter.New(
@@ -282,11 +302,12 @@ func New(path, callbackPath string, options ...login_endpoint_config.Option) (*E
 				},
 			},
 		},
-		CallbackCookieName:   config.CallbackCookieName,
-		CallbackPath:         callbackPath,
-		OauthFlowDuration:    config.OauthFlowDuration,
-		Nonce:                config.Nonce,
-		AllowedRedirectHosts: slices.Clone(config.AllowedRedirectHosts),
+		CallbackCookieName:    config.CallbackCookieName,
+		CallbackPath:          callbackPath,
+		OauthFlowDuration:     config.OauthFlowDuration,
+		Nonce:                 config.Nonce,
+		AllowedRedirectHosts:  slices.Clone(config.AllowedRedirectHosts),
+		RestrictRedirectHosts: config.RestrictRedirectHosts,
 
 		makeState:        makeState,
 		makeCodeVerifier: makeCodeVerifier,

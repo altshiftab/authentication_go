@@ -44,6 +44,9 @@ func TestAuditEvents(t *testing.T) {
 		wantOutcome string
 		// wantParameter is what the client is sent back with.
 		wantParameter string
+		// identity makes the request an identity request, which names no resource.
+		identity  bool
+		wantOauth map[string]any
 	}{
 		{
 			name:          "allowing the client",
@@ -51,6 +54,7 @@ func TestAuditEvents(t *testing.T) {
 			wantMessage:   "An OAuth client was authorized.",
 			wantOutcome:   log_options.OutcomeSuccess,
 			wantParameter: "code",
+			wantOauth:     map[string]any{"client_id": clientId, "resource": "https://api.example.com", "scope": "vocab"},
 		},
 		{
 			name:          "denying the client",
@@ -58,13 +62,32 @@ func TestAuditEvents(t *testing.T) {
 			wantMessage:   "An OAuth client was refused authorization.",
 			wantOutcome:   log_options.OutcomeFailure,
 			wantParameter: "error",
+			wantOauth:     map[string]any{"client_id": clientId, "resource": "https://api.example.com", "scope": "vocab"},
+		},
+		{
+			name:          "allowing a client to know who the user is",
+			decision:      "allow",
+			wantMessage:   "An OAuth client was authorized.",
+			wantOutcome:   log_options.OutcomeSuccess,
+			wantParameter: "code",
+			identity:      true,
+			wantOauth:     map[string]any{"client_id": clientId, "scope": "openid email", "identity": true},
+		},
+		{
+			name:          "denying a client to know who the user is",
+			decision:      "deny",
+			wantMessage:   "An OAuth client was refused authorization.",
+			wantOutcome:   log_options.OutcomeFailure,
+			wantParameter: "error",
+			identity:      true,
+			wantOauth:     map[string]any{"client_id": clientId, "scope": "openid email", "identity": true},
 		},
 	}
 
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
 			store := memory_store.New()
-			requestId, err := store.InsertAuthorizationRequest(t.Context(), &oauth.AuthorizationRequest{
+			request := &oauth.AuthorizationRequest{
 				AccountId:     accountId,
 				ClientId:      clientId,
 				RedirectUri:   "se.vvvp.vocab:/oauth2redirect",
@@ -73,7 +96,12 @@ func TestAuditEvents(t *testing.T) {
 				Resource:      "https://api.example.com",
 				Scope:         "vocab",
 				ExpiresAt:     time.Now().Add(time.Minute),
-			})
+			}
+			if testCase.identity {
+				request.Resource, request.Scope = "", "openid email"
+				request.Identity = &oauth.Identity{MethodReferences: []string{"ext"}, AuthenticatedAt: time.Now()}
+			}
+			requestId, err := store.InsertAuthorizationRequest(t.Context(), request)
 			if err != nil {
 				t.Fatalf("%s: store insert authorization request: %v", testCase.name, err)
 			}
@@ -119,8 +147,8 @@ func TestAuditEvents(t *testing.T) {
 			if user, _ := line["user"].(map[string]any); user["id"] != accountId {
 				t.Errorf("%s: got user %v, want id %q", testCase.name, line["user"], accountId)
 			}
-			if client, _ := line["oauth"].(map[string]any); client["client_id"] != clientId || client["scope"] != "vocab" {
-				t.Errorf("%s: got oauth %v, want client %q and scope vocab", testCase.name, line["oauth"], clientId)
+			if !reflect.DeepEqual(line["oauth"], testCase.wantOauth) {
+				t.Errorf("%s: got oauth %v, want %v", testCase.name, line["oauth"], testCase.wantOauth)
 			}
 		})
 	}

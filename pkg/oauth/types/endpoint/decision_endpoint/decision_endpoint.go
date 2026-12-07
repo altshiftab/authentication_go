@@ -103,13 +103,19 @@ func (e *Endpoint) Initialize(authorizer request_parser.RequestParser[*session_t
 			return e.refusedPage(ctx, sessionToken, authorizationRequest, http.StatusBadRequest, "The request has expired. Start again from the application.", "expired request")
 		}
 
+		// The resource where the request is for one, and an identity request marked as the
+		// authorize and token endpoints mark it.
+		oauthAttributes := []any{slog.String("client_id", authorizationRequest.ClientId)}
+		if authorizationRequest.Resource != "" {
+			oauthAttributes = append(oauthAttributes, slog.String("resource", authorizationRequest.Resource))
+		}
+		oauthAttributes = append(oauthAttributes, slog.String("scope", authorizationRequest.Scope))
+		if authorizationRequest.Identity != nil {
+			oauthAttributes = append(oauthAttributes, slog.Bool("identity", true))
+		}
 		logAttributes := []any{
 			slog.Group("user", slog.String("id", sessionToken.SubjectId)),
-			slog.Group("oauth",
-				slog.String("client_id", authorizationRequest.ClientId),
-				slog.String("resource", authorizationRequest.Resource),
-				slog.String("scope", authorizationRequest.Scope),
-			),
+			slog.Group("oauth", oauthAttributes...),
 		}
 
 		switch decision {

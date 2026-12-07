@@ -100,7 +100,8 @@ func signedIn(at time.Time) *oauth.Authentication {
 	}
 }
 
-func newCentral(t *testing.T) *central {
+// newCentral is the central, its authorize endpoint configured further by the options.
+func newCentral(t *testing.T, options ...func(*authorize_endpoint.Endpoint)) *central {
 	t.Helper()
 
 	privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -132,6 +133,9 @@ func newCentral(t *testing.T) *central {
 	// A server of identities alone: no resource, and no access token key.
 	authorize := authorize_endpoint.New()
 	authorize.Identities = store
+	for _, option := range options {
+		option(authorize)
+	}
 	if err := authorize.Initialize(oidcAuthorizer, issuer, resolver, store, nil); err != nil {
 		t.Fatalf("authorize initialize: %v", err)
 	}
@@ -375,6 +379,9 @@ func TestOidc_AuthorizeRefusals(t *testing.T) {
 		{name: "a resource beside it", changes: map[string]string{"resource": resource}, wantError: "invalid_target"},
 		{name: "a scope beside it", changes: map[string]string{"scope": "openid email vocab"}, wantError: "invalid_scope"},
 		{name: "a nonce too long", changes: map[string]string{"nonce": strings.Repeat("n", authorize_endpoint.MaxNonceLength+1)}, wantError: "invalid_request"},
+		// Neither a database column nor the ID token's JSON takes them.
+		{name: "a nonce that is not UTF-8", changes: map[string]string{"nonce": "\xff"}, wantError: "invalid_request"},
+		{name: "a nonce with a control character", changes: map[string]string{"nonce": "a\x00b"}, wantError: "invalid_request"},
 		{name: "a session naming no sign-in", headers: map[string]string{accountHeader: accountId}, wantError: "login_required"},
 		{
 			name:      "an ended sign-in",
@@ -434,6 +441,99 @@ func TestOidc_AuthorizeRefusals(t *testing.T) {
 			parameters := answered(t, response, redirect)
 			if parameters.Get("error") != testCase.wantError || parameters.Get("code") != "" || parameters.Get("state") != "a-state" {
 				t.Errorf("%s: sent back %v, want error %s", testCase.name, parameters, testCase.wantError)
+			}
+		})
+	}
+}
+
+// A session that cannot vouch for its holder is sent to sign in again, and comes back to the request
+// with the new session, which can; a sign-in just made that still cannot is refused instead, so that
+// no one is sent round for ever.
+func TestOidc_SignInAgain(t *testing.T) {
+	t.Parallel()
+
+	signInUrl, err := url.Parse("https://login.example.test/sign-in?provider=microsoft")
+	if err != nil {
+		t.Fatalf("url parse: %v", err)
+	}
+	withSignIn := func(endpoint *authorize_endpoint.Endpoint) { endpoint.SignInUrl = signInUrl }
+	anHourAgo := time.Now().Add(-time.Hour)
+
+	testCases := []struct {
+		name    string
+		headers map[string]string
+		prepare func(store *memory_store.Store)
+		// wantError is the error the client is sent back with, where the user is not sent to sign in.
+		wantError string
+	}{
+		{
+			name: "a sign-in recorded without its details",
+			prepare: func(store *memory_store.Store) {
+				store.AddAuthentication(accountId, authenticationId, &oauth.Authentication{AccountEmailAddress: ssoTesting.EmailAddress, AuthenticatedAt: anHourAgo})
+			},
+		},
+		{
+			name: "an account whose address changed since",
+			prepare: func(store *memory_store.Store) {
+				authentication := signedIn(anHourAgo)
+				authentication.AccountEmailAddress = "renamed@example.com"
+				store.AddAuthentication(accountId, authenticationId, authentication)
+			},
+		},
+		{name: "an ended sign-in", prepare: func(store *memory_store.Store) { store.EndAuthentication(accountId, authenticationId) }},
+		{name: "a session naming no sign-in", headers: map[string]string{accountHeader: accountId}},
+		{
+			name: "a sign-in just made, recorded without its details",
+			prepare: func(store *memory_store.Store) {
+				store.AddAuthentication(accountId, authenticationId, &oauth.Authentication{AccountEmailAddress: ssoTesting.EmailAddress, AuthenticatedAt: time.Now()})
+			},
+			wantError: "login_required",
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			c := newCentral(t, withSignIn)
+			if testCase.prepare != nil {
+				testCase.prepare(c.store)
+			}
+			headers := asHolder()
+			if testCase.headers != nil {
+				headers = testCase.headers
+			}
+
+			query := identityQuery(tenantClientId, tenantRedirectUri, nil)
+			response := send(t, c.server, http.MethodGet, c.server.URL+authorize_endpoint.DefaultPath+"?"+query, headers, nil)
+			if testCase.wantError != "" {
+				if parameters := answered(t, response, tenantRedirectUri); parameters.Get("error") != testCase.wantError {
+					t.Errorf("%s: sent back %v, want error %s", testCase.name, parameters, testCase.wantError)
+				}
+				return
+			}
+
+			if response.status != http.StatusSeeOther {
+				t.Fatalf("%s: status %d, want 303 to sign in: %s", testCase.name, response.status, response.body)
+			}
+			location, err := url.Parse(response.header.Get("Location"))
+			if err != nil || location == nil {
+				t.Fatalf("%s: location %q: %v", testCase.name, response.header.Get("Location"), err)
+			}
+			if location.Scheme+"://"+location.Host+location.Path != "https://login.example.test/sign-in" || location.Query().Get("provider") != "microsoft" {
+				t.Fatalf("%s: sent to %s, want the sign-in", testCase.name, location)
+			}
+			back := location.Query().Get("redirect")
+			if back != issuer+authorize_endpoint.DefaultPath+"?"+query {
+				t.Fatalf("%s: back to %q, want the request", testCase.name, back)
+			}
+
+			// Signed in again, the user comes back to the request with a session that vouches.
+			c.store.AddAuthentication(accountId, "a-new-authentication", signedIn(time.Now()))
+			returned := send(t, c.server, http.MethodGet, c.server.URL+strings.TrimPrefix(back, issuer),
+				map[string]string{accountHeader: accountId, authenticationHeader: "a-new-authentication"}, nil)
+			if code := answered(t, returned, tenantRedirectUri).Get("code"); code == "" {
+				t.Errorf("%s: no code once signed in again: %s", testCase.name, returned.header.Get("Location"))
 			}
 		})
 	}

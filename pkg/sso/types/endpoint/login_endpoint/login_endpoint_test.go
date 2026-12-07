@@ -597,6 +597,13 @@ func TestEndpoint_AllowedRedirectHosts(t *testing.T) {
 		{name: "the domain itself", options: tenantHosts, redirect: "https://" + testing2.Domain, wantStatus: http.StatusBadRequest},
 		{name: "a host under a tenant host", options: tenantHosts, redirect: "https://x.dd.acme." + testing2.Domain, wantStatus: http.StatusBadRequest},
 		{name: "another site", options: tenantHosts, redirect: "https://example.org", wantStatus: http.StatusBadRequest},
+		{
+			// The allower compares a URL's host lower-cased, and so the hosts too.
+			name:       "a tenant host named in capitals",
+			options:    []login_endpoint_config.Option{login_endpoint_config.WithAllowedRedirectHosts("DD.Acme." + testing2.Domain)},
+			redirect:   "https://dd.acme." + testing2.Domain + "/orders",
+			wantStatus: http.StatusFound,
+		},
 		{name: "without the hosts, any host of the domain", redirect: "https://dd.other." + testing2.Domain + "/orders", wantStatus: http.StatusFound},
 		{name: "without the hosts, no other site", redirect: "https://example.org", wantStatus: http.StatusBadRequest},
 	}
@@ -612,13 +619,41 @@ func TestEndpoint_AllowedRedirectHosts(t *testing.T) {
 	}
 }
 
+// Hosts that could never match a redirect are refused at the start, rather than refusing every
+// sign-in or, named none, allowing every host of the domain.
 func TestInitialize_AllowedRedirectHosts(t *testing.T) {
 	t.Parallel()
 
-	testEndpoint, err := New(defaultPath, defaultCallbackPath, login_endpoint_config.WithAllowedRedirectHosts("dd.acme."+testing2.Domain, ""))
-	if err != nil {
-		t.Fatalf("new endpoint: %v", err)
+	testCases := []struct {
+		name      string
+		hosts     []string
+		wantEmpty string
+		wantErr   error
+	}{
+		{name: "an empty host", hosts: []string{"dd.acme." + testing2.Domain, ""}, wantEmpty: "allowed redirect host"},
+		// An unset setting, split into nothing.
+		{name: "no host", wantEmpty: "allowed redirect hosts"},
+		{name: "a host with a port", hosts: []string{"dd.acme." + testing2.Domain + ":443"}, wantErr: ErrNotHostName},
+		{name: "a URL", hosts: []string{"https://dd.acme." + testing2.Domain}, wantErr: ErrNotHostName},
 	}
 
-	altshiftTestingCmp.CompareErr(t, testEndpoint.Initialize(testing2.Domain, oauthConfig, db), empty_error.New("allowed redirect host"))
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			testEndpoint, err := New(defaultPath, defaultCallbackPath, login_endpoint_config.WithAllowedRedirectHosts(testCase.hosts...))
+			if err != nil {
+				t.Fatalf("%s: new endpoint: %v", testCase.name, err)
+			}
+
+			err = testEndpoint.Initialize(testing2.Domain, oauthConfig, db)
+			if testCase.wantErr != nil {
+				if !errors.Is(err, testCase.wantErr) {
+					t.Errorf("%s: %v, want %v", testCase.name, err, testCase.wantErr)
+				}
+				return
+			}
+			altshiftTestingCmp.CompareErr(t, err, empty_error.New(testCase.wantEmpty))
+		})
+	}
 }

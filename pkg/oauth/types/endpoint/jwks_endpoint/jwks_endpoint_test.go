@@ -132,6 +132,12 @@ func TestEndpoint_Initialize(t *testing.T) {
 	_, forEncryption := newKey(t, "id-3")
 	forEncryption.Use = "enc"
 	noMaterial := &key.Key{Kty: "EC", Kid: "id-4", Alg: "ES256", Use: "sig"}
+	// What utils_go makes of a nil public key: material that is a nil pointer, which would publish a
+	// key without its coordinates.
+	nilMaterial, err := key.NewFromPublicKey((*ecdsa.PublicKey)(nil), "ES256", "id-6", "sig")
+	if err != nil || nilMaterial == nil {
+		t.Fatalf("key new from public key (nil): %v", err)
+	}
 
 	testCases := []struct {
 		name      string
@@ -146,6 +152,7 @@ func TestEndpoint_Initialize(t *testing.T) {
 		{name: "a nil one", keys: []*key.Key{first, nil}, wantNil: "key"},
 		{name: "one without an id", keys: []*key.Key{noId}, wantEmpty: "key id"},
 		{name: "one without material", keys: []*key.Key{noMaterial}, wantNil: "key material"},
+		{name: "one of a nil public key", keys: []*key.Key{nilMaterial}, wantNil: "key material"},
 		{name: "two of one id", keys: []*key.Key{first, sameId}, wantErr: ErrDuplicateKeyId},
 		{name: "one for encryption", keys: []*key.Key{forEncryption}, wantErr: ErrNotForSignatures},
 	}

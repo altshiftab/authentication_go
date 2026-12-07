@@ -21,7 +21,10 @@ type Config struct {
 	OauthFlowDuration    time.Duration
 	Nonce                bool
 	AllowedRedirectHosts []string
-	InsertOauthFlow      func(ctx context.Context, state string, codeVerifier string, redirectUrl string, expirationDuration time.Duration, database *sql.DB) (*oauth_flow.Flow, error)
+	// RestrictRedirectHosts is a config WithAllowedRedirectHosts was given, whose hosts the endpoint
+	// then holds to be named even where none are.
+	RestrictRedirectHosts bool
+	InsertOauthFlow       func(ctx context.Context, state string, codeVerifier string, redirectUrl string, expirationDuration time.Duration, database *sql.DB) (*oauth_flow.Flow, error)
 }
 
 type Option func(*Config)
@@ -63,10 +66,12 @@ func WithNonce(nonce bool) Option {
 // WithAllowedRedirectHosts holds where the browser may be sent once signed in to these hosts,
 // matched exactly, in place of every host of the endpoint's registered domain. A login serving one
 // tenant under a domain it shares with others names the tenant's own hosts, so that a sign-in at it
-// cannot be sent on to another tenant's.
+// cannot be sent on to another tenant's. A host is a name alone, without a port, in any case; the
+// endpoint refuses to start with none, or with one that is not a name.
 func WithAllowedRedirectHosts(hosts ...string) Option {
 	return func(config *Config) {
 		config.AllowedRedirectHosts = hosts
+		config.RestrictRedirectHosts = true
 	}
 }
 

@@ -16,6 +16,9 @@ type Config struct {
 	SelectAuthentication func(ctx context.Context, id string, database *sql.DB) (*authenticationPkg.Authentication, error)
 	TenantId             string
 	TenantName           string
+	// FixedTenant is a processor WithTenant was given, whose id and name active_session_processor.New
+	// then holds to be set even where both are empty.
+	FixedTenant bool
 }
 
 type Option func(*Config)
@@ -45,5 +48,6 @@ func WithTenant(id string, name string) Option {
 	return func(config *Config) {
 		config.TenantId = id
 		config.TenantName = name
+		config.FixedTenant = true
 	}
 }

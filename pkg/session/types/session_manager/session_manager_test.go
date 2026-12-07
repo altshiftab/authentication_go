@@ -182,6 +182,17 @@ func TestNew(t *testing.T) {
 			wantErr:      true,
 		},
 		{
+			// Two settings left unset: a login meant to serve one tenant serving none would be
+			// noticed only at the first sign-in.
+			name:         "a fixed tenant of neither id nor name",
+			signer:       signer,
+			db:           db,
+			issuer:       testIssuer,
+			cookieDomain: testCookieDomain,
+			options:      []session_manager_config.Option{session_manager_config.WithTenant("", "")},
+			wantErr:      true,
+		},
+		{
 			name:         "a fixed tenant whose id holds a colon",
 			signer:       signer,
 			db:           db,
@@ -1899,7 +1910,21 @@ func TestManager_FixedTenant(t *testing.T) {
 				t.Fatalf("mint token: %+v", responseError)
 			}
 
-			for source, token := range map[string]string{"sign-in": createdToken, "refresh": mintedToken} {
+			// A session from before the tenant was fixed, renewed from its cookie by the manager that
+			// fixes it.
+			earlier := newManager(t, signer, &stubs{account: account, authentication: authentication})
+			t.Cleanup(func() { _ = earlier.Db.Close() })
+			earlierSession, responseError := earlier.CreateSession(t.Context(), authentication_method.Sso, testEmail, []byte("hash"))
+			if responseError != nil {
+				t.Fatalf("create earlier session: %+v", responseError)
+			}
+			renewed, responseError := m.RefreshSession(authentication, parseSessionToken(t, sessionCookieValue(t, earlierSession.Headers)), authentication_method.Refresh, 15*time.Minute)
+			if responseError != nil {
+				t.Fatalf("refresh session: %+v", responseError)
+			}
+			renewedToken := sessionCookieValue(t, renewed.Headers)
+
+			for source, token := range map[string]string{"sign-in": createdToken, "device bound refresh": mintedToken, "cookie refresh of an earlier session": renewedToken} {
 				request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil)
 				if err != nil {
 					t.Fatalf("new request: %v", err)
@@ -1939,6 +1964,45 @@ func TestManager_FixedTenant(t *testing.T) {
 			}
 		})
 	}
+}
+
+// sessionCookieValue is the session token a response sets as its cookie.
+func sessionCookieValue(t *testing.T, headers []*response.HeaderEntry) string {
+	t.Helper()
+
+	for _, header := range headers {
+		if header == nil || header.Name != "Set-Cookie" {
+			continue
+		}
+		cookie, err := http.ParseSetCookie(header.Value)
+		if err != nil {
+			t.Fatalf("parse set cookie: %v", err)
+		}
+		if cookie.Value != "" {
+			return cookie.Value
+		}
+	}
+	t.Fatalf("no session cookie in %+v", headers)
+	return ""
+}
+
+// parseSessionToken is the session token as an authorizer reads it from its encoded form.
+func parseSessionToken(t *testing.T, encoded string) *session_token.Token {
+	t.Helper()
+
+	_, payload, _, err := altshiftJws.Parse(encoded)
+	if err != nil {
+		t.Fatalf("jws parse: %v", err)
+	}
+	var claims session_claims.Claims
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		t.Fatalf("json unmarshal: %v", err)
+	}
+	parsed, err := session_token.Parse(&claims)
+	if err != nil || parsed == nil {
+		t.Fatalf("session token parse: %v", err)
+	}
+	return parsed
 }
 
 // A manager recording the details writes them with the authentication, through the insert that

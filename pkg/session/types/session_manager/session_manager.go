@@ -518,6 +518,13 @@ func (m *Manager) RefreshSession(
 			ServerError: altshiftErrors.NewWithTrace(nil_error.New("new session token claims")),
 		}
 	}
+	// A login serving one tenant renews every session for it, as it mints them, so that a session
+	// from before the tenant was fixed, or from under another, is not renewed as it was.
+	if fixedTenant := m.Tenant; fixedTenant != nil {
+		newSessionTokenClaims.AuthorizedParty = fixedTenant.AuthorizedParty()
+		newSessionToken.TenantId = fixedTenant.Id
+		newSessionToken.TenantName = fixedTenant.Name
+	}
 	newSessionTokenExpiresAt := newSessionTokenClaims.ExpiresAt
 	if newSessionTokenExpiresAt == nil {
 		return nil, &response_error.ResponseError{
@@ -923,7 +930,7 @@ func New(
 		return nil, altshiftErrors.NewWithTrace(nil_error.New("insert authentication with details"))
 	}
 
-	if config.TenantId != "" || config.TenantName != "" {
+	if config.FixedTenant || config.TenantId != "" || config.TenantName != "" {
 		var err error
 		fixedTenant, err = tenant.New(config.TenantId, config.TenantName)
 		if err != nil {

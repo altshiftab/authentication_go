@@ -222,7 +222,7 @@ func New(
 	config := active_session_processor_config.New(options...)
 
 	var fixedTenant *tenant.Tenant
-	if config.TenantId != "" || config.TenantName != "" {
+	if config.FixedTenant || config.TenantId != "" || config.TenantName != "" {
 		var err error
 		fixedTenant, err = tenant.New(config.TenantId, config.TenantName)
 		if err != nil {

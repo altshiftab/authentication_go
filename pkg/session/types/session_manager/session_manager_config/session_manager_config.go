@@ -51,6 +51,9 @@ type Config struct {
 	SessionCookieOptions      []session_cookie_config.Option
 	TenantId                  string
 	TenantName                string
+	// FixedTenant is a manager WithTenant was given, whose id and name session_manager.New then
+	// holds to be set even where both are empty.
+	FixedTenant bool
 
 	// RecordAuthenticationDetails records with each authentication the details of the sign-in, with
 	// InsertAuthenticationWithDetails in place of InsertAuthentication; see
@@ -162,6 +165,7 @@ func WithTenant(id string, name string) Option {
 	return func(config *Config) {
 		config.TenantId = id
 		config.TenantName = name
+		config.FixedTenant = true
 	}
 }
 

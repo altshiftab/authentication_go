@@ -21,6 +21,7 @@ import (
 	"github.com/altshiftab/utils_go/pkg/http/mux/types/response_error"
 	"github.com/altshiftab/utils_go/pkg/json/jose/jwk/types/key"
 	"github.com/altshiftab/utils_go/pkg/json/jose/jwk/types/key_set"
+	"github.com/altshiftab/utils_go/pkg/utils"
 )
 
 const DefaultPath = "/oauth/jwks"
@@ -51,7 +52,7 @@ func (e *Endpoint) Initialize(keys ...*key.Key) error {
 		if publishedKey.Kid == "" {
 			return altshiftErrors.NewWithTrace(empty_error.New("key id"))
 		}
-		if publishedKey.Material == nil {
+		if utils.IsNil(publishedKey.Material) {
 			return altshiftErrors.NewWithTrace(nil_error.New("key material"), publishedKey.Kid)
 		}
 		if publishedKey.Use != "" && publishedKey.Use != "sig" {

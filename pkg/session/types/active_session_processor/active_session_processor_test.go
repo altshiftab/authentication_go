@@ -134,6 +134,13 @@ func TestNew(t *testing.T) {
 			wantErr:    true,
 		},
 		{
+			name:       "a fixed tenant of neither id nor name",
+			authorizer: authorizer,
+			db:         db,
+			options:    []active_session_processor_config.Option{active_session_processor_config.WithTenant("", "")},
+			wantErr:    true,
+		},
+		{
 			name:       "a fixed tenant whose id holds a colon",
 			authorizer: authorizer,
 			db:         db,
