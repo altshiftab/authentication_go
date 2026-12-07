@@ -33,6 +33,8 @@ const (
 	accountId        = "test-account-id"
 	tenantId         = "test-tenant-id"
 	tenantName       = "test-tenant-name"
+	fixedTenantId    = "fixed-tenant-id"
+	fixedTenantName  = "fixed-tenant-name"
 	adminRole        = "admin"
 	superAdminRole   = "super-admin"
 	otherRole        = "other"
@@ -110,18 +112,41 @@ func TestNew(t *testing.T) {
 		name       string
 		authorizer *authorizer_request_parser.Parser
 		db         *sql.DB
+		options    []active_session_processor_config.Option
+		wantTenant string
 		wantErr    bool
 	}{
 		{name: "valid", authorizer: authorizer, db: db},
 		{name: "nil authorizer", db: db, wantErr: true},
 		{name: "nil db", authorizer: authorizer, wantErr: true},
+		{
+			name:       "a fixed tenant",
+			authorizer: authorizer,
+			db:         db,
+			options:    []active_session_processor_config.Option{active_session_processor_config.WithTenant("acme", "Acme AB")},
+			wantTenant: "acme:Acme AB",
+		},
+		{
+			name:       "a fixed tenant of no name",
+			authorizer: authorizer,
+			db:         db,
+			options:    []active_session_processor_config.Option{active_session_processor_config.WithTenant("acme", "")},
+			wantErr:    true,
+		},
+		{
+			name:       "a fixed tenant whose id holds a colon",
+			authorizer: authorizer,
+			db:         db,
+			options:    []active_session_processor_config.Option{active_session_processor_config.WithTenant("ac:me", "Acme AB")},
+			wantErr:    true,
+		},
 	}
 
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 
-			processor, err := New(testCase.authorizer, testCase.db)
+			processor, err := New(testCase.authorizer, testCase.db, testCase.options...)
 			if testCase.wantErr {
 				if err == nil {
 					t.Errorf("expected error")
@@ -133,6 +158,9 @@ func TestNew(t *testing.T) {
 			}
 			if processor == nil || processor.selectAuthentication == nil {
 				t.Fatalf("incomplete processor: %+v", processor)
+			}
+			if got := processor.Tenant.AuthorizedParty(); got != testCase.wantTenant {
+				t.Errorf("tenant: got %q, want %q", got, testCase.wantTenant)
 			}
 		})
 	}
@@ -147,12 +175,17 @@ func TestProcessor_Process(t *testing.T) {
 		authorizer_request_parser_config.WithSuperAdminRoles(superAdminRole),
 	)
 	tenantAuthorizer := newAuthorizer(t, authorizer_request_parser_config.WithAllowedTenantId(tenantId))
+	fixedTenantAuthorizer := newAuthorizer(t, authorizer_request_parser_config.WithAllowedTenantId(fixedTenantId))
+	withFixedTenant := []active_session_processor_config.Option{
+		active_session_processor_config.WithTenant(fixedTenantId, fixedTenantName),
+	}
 
 	testCases := []struct {
 		name           string
 		cancelled      bool
 		nilToken       bool
 		authorizer     *authorizer_request_parser.Parser
+		options        []active_session_processor_config.Option
 		token          *session_token.Token
 		authentication func(*authenticationPkg.Authentication)
 		selectErr      error
@@ -224,6 +257,36 @@ func TestProcessor_Process(t *testing.T) {
 			wantStatus: http.StatusForbidden,
 		},
 		{
+			// A login serving one tenant alone: its accounts carry no customer, and the tenant it
+			// is configured with is what its tenant-restricted authorizer is asked about.
+			name:       "a fixed tenant for an account of no customer",
+			authorizer: fixedTenantAuthorizer,
+			options:    withFixedTenant,
+			authentication: func(authentication *authenticationPkg.Authentication) {
+				authentication.Account.Customer = nil
+			},
+			wantPass:   true,
+			wantRoles:  []string{adminRole},
+			wantTenant: fixedTenantId,
+		},
+		{
+			name:       "a fixed tenant over the account's customer",
+			options:    withFixedTenant,
+			wantPass:   true,
+			wantRoles:  []string{adminRole},
+			wantTenant: fixedTenantId,
+		},
+		{
+			// Without the fixed tenant, the same account has none, which the authorizer refuses:
+			// what the processor of a tenant login would do if it were not given the tenant.
+			name:       "no fixed tenant for an account of no customer",
+			authorizer: fixedTenantAuthorizer,
+			authentication: func(authentication *authenticationPkg.Authentication) {
+				authentication.Account.Customer = nil
+			},
+			wantStatus: http.StatusForbidden,
+		},
+		{
 			name:       "tenant removed",
 			authorizer: tenantAuthorizer,
 			authentication: func(authentication *authenticationPkg.Authentication) {
@@ -285,9 +348,14 @@ func TestProcessor_Process(t *testing.T) {
 			processor, err := New(
 				authorizer,
 				altshiftSqlTesting.NewDb(),
-				active_session_processor_config.WithSelectAuthentication(
-					selectReturning(authentication, testCase.selectErr),
-				),
+				append(
+					[]active_session_processor_config.Option{
+						active_session_processor_config.WithSelectAuthentication(
+							selectReturning(authentication, testCase.selectErr),
+						),
+					},
+					testCase.options...,
+				)...,
 			)
 			if err != nil {
 				t.Fatalf("new: %v", err)

@@ -14,6 +14,7 @@ import (
 
 	"github.com/altshiftab/authentication_go/pkg/api_key/api_key_cruder"
 	"github.com/altshiftab/authentication_go/pkg/session/types/active_session_processor"
+	"github.com/altshiftab/authentication_go/pkg/session/types/active_session_processor/active_session_processor_config"
 	"github.com/altshiftab/authentication_go/pkg/session/types/authorizer_request_parser"
 	"github.com/altshiftab/authentication_go/pkg/session/types/session_token"
 	altshiftDatabase "github.com/altshiftab/utils_go/pkg/database"
@@ -44,7 +45,13 @@ type UrlInput struct {
 
 var urlParser = query_extractor.New[*UrlInput]()
 
-func (e *Endpoint) Initialize(authorizer *authorizer_request_parser.Parser, db *sql.DB) error {
+// Initialize wires the endpoint. The options configure the processor that checks the token against
+// the database, as active_session_processor_config.WithTenant does for a login serving one tenant.
+func (e *Endpoint) Initialize(
+	authorizer *authorizer_request_parser.Parser,
+	db *sql.DB,
+	activeSessionProcessorOptions ...active_session_processor_config.Option,
+) error {
 	if authorizer == nil {
 		return altshiftErrors.NewWithTrace(nil_error.New("authorizer"))
 	}
@@ -55,7 +62,7 @@ func (e *Endpoint) Initialize(authorizer *authorizer_request_parser.Parser, db *
 	// The token is checked against the database as well as by its signature: a sign-in that has
 	// ended, a locked account and a role taken away are refused here at once, rather than when the
 	// token expires.
-	activeSessionProcessor, err := active_session_processor.New(authorizer, db)
+	activeSessionProcessor, err := active_session_processor.New(authorizer, db, activeSessionProcessorOptions...)
 	if err != nil {
 		return fmt.Errorf("active session processor new: %w", err)
 	}

@@ -47,6 +47,8 @@ type Config struct {
 	InsertAuthentication      func(ctx context.Context, accountId string, idTokenHash []byte, expirationDuration time.Duration, metadata *authenticationPkg.ClientMetadata, database *sql.DB) (*authenticationPkg.Authentication, error)
 	InsertDbscChallenge       func(ctx context.Context, challenge string, authenticationId string, expirationDuration time.Duration, db *sql.DB) error
 	SessionCookieOptions      []session_cookie_config.Option
+	TenantId                  string
+	TenantName                string
 }
 
 type Option func(*Config)
@@ -140,5 +142,15 @@ func WithInsertDbscChallenge(insertDbscChallenge func(ctx context.Context, chall
 func WithSessionCookieOptions(sessionCookieOptions ...session_cookie_config.Option) Option {
 	return func(config *Config) {
 		config.SessionCookieOptions = sessionCookieOptions
+	}
+}
+
+// WithTenant fixes the tenant every session is minted for, whatever customer the account has: a
+// login serving one tenant alone, whose accounts are that tenant's members. session_manager.New
+// refuses an id or a name left empty, and an id with a colon in it.
+func WithTenant(id string, name string) Option {
+	return func(config *Config) {
+		config.TenantId = id
+		config.TenantName = name
 	}
 }

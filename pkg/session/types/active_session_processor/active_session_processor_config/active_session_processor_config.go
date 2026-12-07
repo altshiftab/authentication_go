@@ -14,6 +14,8 @@ var DefaultSelectAuthentication = database.SelectRefreshAuthentication
 
 type Config struct {
 	SelectAuthentication func(ctx context.Context, id string, database *sql.DB) (*authenticationPkg.Authentication, error)
+	TenantId             string
+	TenantName           string
 }
 
 type Option func(*Config)
@@ -32,5 +34,16 @@ func New(options ...Option) *Config {
 func WithSelectAuthentication(selectAuthentication func(ctx context.Context, id string, database *sql.DB) (*authenticationPkg.Authentication, error)) Option {
 	return func(config *Config) {
 		config.SelectAuthentication = selectAuthentication
+	}
+}
+
+// WithTenant fixes the tenant the token passed on carries, and the authorizer's tenant question is
+// asked of, whatever customer the account has: the processor of a login serving one tenant alone,
+// configured as its session manager is. active_session_processor.New refuses an id or a name left
+// empty, and an id with a colon in it.
+func WithTenant(id string, name string) Option {
+	return func(config *Config) {
+		config.TenantId = id
+		config.TenantName = name
 	}
 }

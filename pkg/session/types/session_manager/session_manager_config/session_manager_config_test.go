@@ -173,4 +173,12 @@ func TestOptions(t *testing.T) {
 			t.Errorf("session cookie options: got %d", len(config.SessionCookieOptions))
 		}
 	})
+
+	t.Run("with tenant", func(t *testing.T) {
+		t.Parallel()
+		c := New(WithTenant("acme", "Acme AB"))
+		if c.TenantId != "acme" || c.TenantName != "Acme AB" {
+			t.Errorf("tenant: got %q and %q", c.TenantId, c.TenantName)
+		}
+	})
 }

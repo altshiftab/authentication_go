@@ -41,4 +41,13 @@ func TestOptions(t *testing.T) {
 			t.Errorf("expected the configured function to be invoked")
 		}
 	})
+
+	t.Run("with tenant", func(t *testing.T) {
+		t.Parallel()
+
+		config := New(WithTenant("acme", "Acme AB"))
+		if config.TenantId != "acme" || config.TenantName != "Acme AB" {
+			t.Errorf("tenant: got %q and %q", config.TenantId, config.TenantName)
+		}
+	})
 }

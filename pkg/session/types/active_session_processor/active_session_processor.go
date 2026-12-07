@@ -26,13 +26,13 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
-	"strings"
 
 	authenticationPkg "github.com/altshiftab/authentication_go/pkg/database/types/authentication"
 	sessionErrors "github.com/altshiftab/authentication_go/pkg/session/errors"
 	"github.com/altshiftab/authentication_go/pkg/session/types/active_session_processor/active_session_processor_config"
 	"github.com/altshiftab/authentication_go/pkg/session/types/authorizer_request_parser"
 	"github.com/altshiftab/authentication_go/pkg/session/types/session_token"
+	"github.com/altshiftab/authentication_go/pkg/session/types/tenant"
 	altshiftErrors "github.com/altshiftab/utils_go/pkg/errors"
 	"github.com/altshiftab/utils_go/pkg/errors/types/empty_error"
 	"github.com/altshiftab/utils_go/pkg/errors/types/nil_error"
@@ -53,6 +53,9 @@ type Processor struct {
 	// again of the account.
 	Authorizer *authorizer_request_parser.Parser
 	Db         *sql.DB
+	// Tenant is the tenant every account is taken to be of, where the service fixes one; nil takes
+	// each account's customer.
+	Tenant *tenant.Tenant
 
 	selectAuthentication func(ctx context.Context, id string, database *sql.DB) (*authenticationPkg.Authentication, error)
 }
@@ -165,10 +168,15 @@ func (p *Processor) Process(
 		}
 	}
 
+	accountTenant, err := tenant.Of(p.Tenant, account)
+	if err != nil {
+		return nil, &response_error.ResponseError{ServerError: altshiftErrors.New(fmt.Errorf("tenant of: %w", err), account.Id)}
+	}
+
 	var tenantId, tenantName string
-	if customer := account.Customer; customer != nil {
-		tenantId = customer.Id
-		tenantName = customer.Name
+	if accountTenant != nil {
+		tenantId = accountTenant.Id
+		tenantName = accountTenant.Name
 	}
 
 	if err := authorizer.Admits(account.Roles, tenantId); err != nil {
@@ -191,10 +199,7 @@ func (p *Processor) Process(
 	if claims := sessionToken.Claims; claims != nil {
 		currentClaims := *claims
 		currentClaims.Roles = slices.Clone(account.Roles)
-		currentClaims.AuthorizedParty = ""
-		if tenantId != "" || tenantName != "" {
-			currentClaims.AuthorizedParty = strings.Join([]string{tenantId, tenantName}, ":")
-		}
+		currentClaims.AuthorizedParty = accountTenant.AuthorizedParty()
 		current.Claims = &currentClaims
 	}
 
@@ -216,9 +221,19 @@ func New(
 
 	config := active_session_processor_config.New(options...)
 
+	var fixedTenant *tenant.Tenant
+	if config.TenantId != "" || config.TenantName != "" {
+		var err error
+		fixedTenant, err = tenant.New(config.TenantId, config.TenantName)
+		if err != nil {
+			return nil, fmt.Errorf("tenant new: %w", err)
+		}
+	}
+
 	return &Processor{
 		Authorizer:           authorizer,
 		Db:                   db,
+		Tenant:               fixedTenant,
 		selectAuthentication: config.SelectAuthentication,
 	}, nil
 }

@@ -22,6 +22,7 @@ import (
 	"github.com/altshiftab/authentication_go/pkg/session/types/session_manager/mint_token_config"
 	"github.com/altshiftab/authentication_go/pkg/session/types/session_manager/session_manager_config"
 	"github.com/altshiftab/authentication_go/pkg/session/types/session_token"
+	"github.com/altshiftab/authentication_go/pkg/session/types/tenant"
 	altshiftCryptoInterfaces "github.com/altshiftab/utils_go/pkg/crypto/interfaces"
 	altshiftDatabase "github.com/altshiftab/utils_go/pkg/database"
 	altshiftErrors "github.com/altshiftab/utils_go/pkg/errors"
@@ -55,14 +56,17 @@ type Manager struct {
 	CookieDomain string
 	Db           *sql.DB
 
-	CookieName                string
-	InitialSessionDuration    time.Duration
-	AuthenticationDuration    time.Duration
-	IdleDuration              time.Duration
-	DbscChallengeDuration     time.Duration
-	DbscRegisterPath          string
-	DbscAlgs                  []string
-	SessionCookieOptions      []session_cookie_config.Option
+	CookieName             string
+	InitialSessionDuration time.Duration
+	AuthenticationDuration time.Duration
+	IdleDuration           time.Duration
+	DbscChallengeDuration  time.Duration
+	DbscRegisterPath       string
+	DbscAlgs               []string
+	SessionCookieOptions   []session_cookie_config.Option
+	// Tenant is the tenant every session is minted for, where the service fixes one; nil takes each
+	// account's customer.
+	Tenant                    *tenant.Tenant
 	selectEmailAddressAccount func(ctx context.Context, emailAddress string, database *sql.DB) (*accountPkg.Account, error)
 	insertAuthentication      func(ctx context.Context, accountId string, idTokenHash []byte, expirationDuration time.Duration, metadata *authenticationPkg.ClientMetadata, database *sql.DB) (*authenticationPkg.Authentication, error)
 	insertDbscChallenge       func(ctx context.Context, challenge string, authenticationId string, expirationDuration time.Duration, db *sql.DB) error
@@ -205,25 +209,13 @@ func (m *Manager) CreateSession(ctx context.Context, authMethod string, emailAdd
 		}
 	}
 
-	var authorizedParty string
-	customer := account.Customer
-	if customer != nil {
-		customerId := customer.Id
-		if customerId == "" {
-			return nil, &response_error.ResponseError{
-				ServerError: altshiftErrors.NewWithTrace(empty_error.New("authentication account customer id")),
-			}
+	sessionTenant, err := tenant.Of(m.Tenant, account)
+	if err != nil {
+		return nil, &response_error.ResponseError{
+			ServerError: altshiftErrors.New(fmt.Errorf("tenant of: %w", err)),
 		}
-
-		customerName := customer.Name
-		if customerName == "" {
-			return nil, &response_error.ResponseError{
-				ServerError: altshiftErrors.NewWithTrace(empty_error.New("authentication account customer name")),
-			}
-		}
-
-		authorizedParty = strings.Join([]string{customerId, customerName}, ":")
 	}
+	authorizedParty := sessionTenant.AuthorizedParty()
 
 	if account.Locked {
 		return nil, &response_error.ResponseError{
@@ -685,20 +677,13 @@ func (m *Manager) MintToken(
 		}
 	}
 
-	var authorizedParty string
-	if customer := account.Customer; customer != nil {
-		if customer.Id == "" {
-			return nil, "", &response_error.ResponseError{
-				ServerError: altshiftErrors.NewWithTrace(empty_error.New("authentication account customer id")),
-			}
+	sessionTenant, err := tenant.Of(m.Tenant, account)
+	if err != nil {
+		return nil, "", &response_error.ResponseError{
+			ServerError: altshiftErrors.New(fmt.Errorf("tenant of: %w", err)),
 		}
-		if customer.Name == "" {
-			return nil, "", &response_error.ResponseError{
-				ServerError: altshiftErrors.NewWithTrace(empty_error.New("authentication account customer name")),
-			}
-		}
-		authorizedParty = strings.Join([]string{customer.Id, customer.Name}, ":")
 	}
+	authorizedParty := sessionTenant.AuthorizedParty()
 
 	sessionExpiresAt := altshiftTime.Min(new(time.Now().Add(sessionDuration)), authenticationExpiresAt)
 	if sessionExpiresAt == nil {
@@ -893,6 +878,15 @@ func New(
 
 	config := session_manager_config.New(options...)
 
+	var fixedTenant *tenant.Tenant
+	if config.TenantId != "" || config.TenantName != "" {
+		var err error
+		fixedTenant, err = tenant.New(config.TenantId, config.TenantName)
+		if err != nil {
+			return nil, fmt.Errorf("tenant new: %w", err)
+		}
+	}
+
 	return &Manager{
 		Signer:                    signer,
 		Db:                        db,
@@ -906,6 +900,7 @@ func New(
 		DbscRegisterPath:          config.DbscRegisterPath,
 		DbscAlgs:                  config.DbscAlgs,
 		SessionCookieOptions:      config.SessionCookieOptions,
+		Tenant:                    fixedTenant,
 		selectEmailAddressAccount: config.SelectEmailAddressAccount,
 		insertAuthentication:      config.InsertAuthentication,
 		insertDbscChallenge:       config.InsertDbscChallenge,

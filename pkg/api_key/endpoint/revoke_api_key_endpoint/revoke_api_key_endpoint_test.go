@@ -13,8 +13,10 @@ import (
 	"github.com/altshiftab/authentication_go/pkg/api_key/api_key_cruder"
 	"github.com/altshiftab/authentication_go/pkg/api_key/public_key"
 	apiKeyTesting "github.com/altshiftab/authentication_go/pkg/api_key/testing"
+	"github.com/altshiftab/authentication_go/pkg/session/types/active_session_processor/active_session_processor_config"
 	"github.com/altshiftab/authentication_go/pkg/session/types/authorizer_request_parser"
 	altshiftSqlTesting "github.com/altshiftab/utils_go/pkg/database/sql/testing"
+	"github.com/altshiftab/utils_go/pkg/errors/types/empty_error"
 	"github.com/altshiftab/utils_go/pkg/errors/types/nil_error"
 	muxPkg "github.com/altshiftab/utils_go/pkg/http/mux"
 	muxTesting "github.com/altshiftab/utils_go/pkg/http/mux/testing"
@@ -37,11 +39,27 @@ func TestInitialize(t *testing.T) {
 		name       string
 		authorizer *authorizer_request_parser.Parser
 		db         *sql.DB
+		options    []active_session_processor_config.Option
 		wantErr    error
 	}{
 		{name: "valid arguments", authorizer: apiKeyTesting.Authorizer, db: emptyDb},
 		{name: "nil authorizer", db: emptyDb, wantErr: nil_error.New("authorizer")},
 		{name: "nil database", authorizer: apiKeyTesting.Authorizer, wantErr: nil_error.New("sql database")},
+		{
+			// The options reach the processor: a login serving one tenant gives it the tenant,
+			// and one it would refuse is refused here.
+			name:       "a fixed tenant",
+			authorizer: apiKeyTesting.Authorizer,
+			db:         emptyDb,
+			options:    []active_session_processor_config.Option{active_session_processor_config.WithTenant("acme", "Acme AB")},
+		},
+		{
+			name:       "a fixed tenant of no name",
+			authorizer: apiKeyTesting.Authorizer,
+			db:         emptyDb,
+			options:    []active_session_processor_config.Option{active_session_processor_config.WithTenant("acme", "")},
+			wantErr:    empty_error.New("tenant name"),
+		},
 	}
 
 	for _, testCase := range testCases {
@@ -49,7 +67,7 @@ func TestInitialize(t *testing.T) {
 			t.Parallel()
 
 			testEndpoint := New()
-			err := testEndpoint.Initialize(testCase.authorizer, testCase.db)
+			err := testEndpoint.Initialize(testCase.authorizer, testCase.db, testCase.options...)
 			altshiftTestingCmp.CompareErr(t, err, testCase.wantErr)
 		})
 	}

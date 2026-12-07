@@ -37,6 +37,7 @@ import (
 	"github.com/altshiftab/utils_go/pkg/http/mux/types/response"
 	"github.com/altshiftab/utils_go/pkg/http/mux/types/response_error"
 	altshiftHttpTypes "github.com/altshiftab/utils_go/pkg/http/types"
+	altshiftJws "github.com/altshiftab/utils_go/pkg/json/jose/jws"
 	"github.com/altshiftab/utils_go/pkg/json/jose/jwt/types/claim_strings"
 	"github.com/altshiftab/utils_go/pkg/json/jose/jwt/types/claims/registered_claims"
 	"github.com/altshiftab/utils_go/pkg/json/jose/jwt/types/claims/session_claims"
@@ -78,7 +79,7 @@ type stubs struct {
 	insertedAuth   int
 }
 
-func newManager(t *testing.T, signer altshiftCryptoInterfaces.NamedSigner, s *stubs) *Manager {
+func newManager(t *testing.T, signer altshiftCryptoInterfaces.NamedSigner, s *stubs, options ...session_manager_config.Option) *Manager {
 	t.Helper()
 
 	db := altshiftSqlTesting.NewDb()
@@ -88,7 +89,7 @@ func newManager(t *testing.T, signer altshiftCryptoInterfaces.NamedSigner, s *st
 		db,
 		testIssuer,
 		testCookieDomain,
-		session_manager_config.WithSelectEmailAddressAccount(
+		append([]session_manager_config.Option{session_manager_config.WithSelectEmailAddressAccount(
 			func(_ context.Context, _ string, _ *sql.DB) (*accountPkg.Account, error) {
 				if s.selectErr != nil {
 					return nil, s.selectErr
@@ -96,21 +97,21 @@ func newManager(t *testing.T, signer altshiftCryptoInterfaces.NamedSigner, s *st
 				return s.account, nil
 			},
 		),
-		session_manager_config.WithInsertAuthentication(
-			func(_ context.Context, _ string, _ []byte, _ time.Duration, _ *authenticationPkg.ClientMetadata, _ *sql.DB) (*authenticationPkg.Authentication, error) {
-				s.insertedAuth++
-				if s.insertAuthErr != nil {
-					return nil, s.insertAuthErr
-				}
-				return s.authentication, nil
-			},
-		),
-		session_manager_config.WithInsertDbscChallenge(
-			func(_ context.Context, challenge string, _ string, _ time.Duration, _ *sql.DB) error {
-				s.dbscChallenges = append(s.dbscChallenges, challenge)
-				return s.insertDbscErr
-			},
-		),
+			session_manager_config.WithInsertAuthentication(
+				func(_ context.Context, _ string, _ []byte, _ time.Duration, _ *authenticationPkg.ClientMetadata, _ *sql.DB) (*authenticationPkg.Authentication, error) {
+					s.insertedAuth++
+					if s.insertAuthErr != nil {
+						return nil, s.insertAuthErr
+					}
+					return s.authentication, nil
+				},
+			),
+			session_manager_config.WithInsertDbscChallenge(
+				func(_ context.Context, challenge string, _ string, _ time.Duration, _ *sql.DB) error {
+					s.dbscChallenges = append(s.dbscChallenges, challenge)
+					return s.insertDbscErr
+				},
+			)}, options...)...,
 	)
 	if err != nil {
 		t.Fatalf("session manager new: %v", err)
@@ -157,9 +158,38 @@ func TestNew(t *testing.T) {
 		db           *sql.DB
 		issuer       string
 		cookieDomain string
+		options      []session_manager_config.Option
+		wantTenant   string
 		wantErr      bool
 	}{
 		{name: "success", signer: signer, db: db, issuer: testIssuer, cookieDomain: testCookieDomain},
+		{
+			name:         "a fixed tenant",
+			signer:       signer,
+			db:           db,
+			issuer:       testIssuer,
+			cookieDomain: testCookieDomain,
+			options:      []session_manager_config.Option{session_manager_config.WithTenant("acme", "Acme AB")},
+			wantTenant:   "acme:Acme AB",
+		},
+		{
+			name:         "a fixed tenant of no id",
+			signer:       signer,
+			db:           db,
+			issuer:       testIssuer,
+			cookieDomain: testCookieDomain,
+			options:      []session_manager_config.Option{session_manager_config.WithTenant("", "Acme AB")},
+			wantErr:      true,
+		},
+		{
+			name:         "a fixed tenant whose id holds a colon",
+			signer:       signer,
+			db:           db,
+			issuer:       testIssuer,
+			cookieDomain: testCookieDomain,
+			options:      []session_manager_config.Option{session_manager_config.WithTenant("ac:me", "Acme AB")},
+			wantErr:      true,
+		},
 		{name: "nil signer", signer: nil, db: db, issuer: testIssuer, cookieDomain: testCookieDomain, wantErr: true},
 		{name: "nil db", signer: signer, db: nil, issuer: testIssuer, cookieDomain: testCookieDomain, wantErr: true},
 		{name: "empty issuer", signer: signer, db: db, issuer: "", cookieDomain: testCookieDomain, wantErr: true},
@@ -168,9 +198,12 @@ func TestNew(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			_, err := New(tt.signer, tt.db, tt.issuer, tt.cookieDomain)
+			m, err := New(tt.signer, tt.db, tt.issuer, tt.cookieDomain, tt.options...)
 			if (err != nil) != tt.wantErr {
-				t.Errorf("New() err = %v, wantErr = %v", err, tt.wantErr)
+				t.Fatalf("New() err = %v, wantErr = %v", err, tt.wantErr)
+			}
+			if err == nil && m.Tenant.AuthorizedParty() != tt.wantTenant {
+				t.Errorf("tenant: got %q, want %q", m.Tenant.AuthorizedParty(), tt.wantTenant)
 			}
 		})
 	}
@@ -1758,6 +1791,139 @@ func TestClientMetadataFromContext(t *testing.T) {
 			}
 			if *got != *testCase.want {
 				t.Errorf("got %+v, want %+v", *got, *testCase.want)
+			}
+		})
+	}
+}
+
+// A login serving one tenant alone mints every session for that tenant, whatever customer its
+// accounts have -- in its own database they have none -- and a service restricted to the tenant
+// admits the sessions it mints, whether at sign-in or at a refresh.
+func TestManager_FixedTenant(t *testing.T) {
+	t.Parallel()
+
+	signer := newTestSigner(t)
+
+	const (
+		fixedTenantId   = "acme"
+		fixedTenantName = "Acme AB"
+	)
+	withFixedTenant := []session_manager_config.Option{session_manager_config.WithTenant(fixedTenantId, fixedTenantName)}
+
+	testCases := []struct {
+		name          string
+		options       []session_manager_config.Option
+		account       func() *accountPkg.Account
+		wantTenantId  string
+		wantAdmission bool
+	}{
+		{
+			name:          "the fixed tenant for an account of no customer",
+			options:       withFixedTenant,
+			account:       newAccount,
+			wantTenantId:  fixedTenantId,
+			wantAdmission: true,
+		},
+		{
+			name:          "the fixed tenant over the account's customer",
+			options:       withFixedTenant,
+			account:       newAccountWithCustomer,
+			wantTenantId:  fixedTenantId,
+			wantAdmission: true,
+		},
+		{
+			name:         "the account's customer, without a fixed tenant",
+			account:      newAccountWithCustomer,
+			wantTenantId: "cust-id",
+		},
+		{
+			name:    "no tenant, without a fixed tenant",
+			account: newAccount,
+		},
+	}
+
+	tenantAuthorizer, err := authorizer_request_parser.New(
+		signer,
+		testIssuer,
+		testCookieDomain,
+		authorizer_request_parser_config.WithAllowedTenantId(fixedTenantId),
+	)
+	if err != nil {
+		t.Fatalf("authorizer request parser new: %v", err)
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			account := testCase.account()
+			authentication := newAuthentication()
+			authentication.Account = account
+
+			m := newManager(t, signer, &stubs{account: account, authentication: authentication}, testCase.options...)
+			t.Cleanup(func() { _ = m.Db.Close() })
+
+			created, responseError := m.CreateSession(t.Context(), authentication_method.Sso, testEmail, []byte("hash"))
+			if responseError != nil {
+				t.Fatalf("create session: %+v", responseError)
+			}
+			var createdToken string
+			for _, header := range created.Headers {
+				if header.Name != "Set-Cookie" {
+					continue
+				}
+				cookie, err := http.ParseSetCookie(header.Value)
+				if err != nil {
+					t.Fatalf("parse set cookie: %v", err)
+				}
+				createdToken = cookie.Value
+			}
+			if createdToken == "" {
+				t.Fatalf("no session cookie in %+v", created.Headers)
+			}
+
+			_, mintedToken, responseError := m.MintToken(authentication, authentication_method.Sso, 15*time.Minute)
+			if responseError != nil {
+				t.Fatalf("mint token: %+v", responseError)
+			}
+
+			for source, token := range map[string]string{"sign-in": createdToken, "refresh": mintedToken} {
+				request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil)
+				if err != nil {
+					t.Fatalf("new request: %v", err)
+				}
+				request.Header.Set("Cookie", "session="+token)
+
+				sessionToken, responseError := tenantAuthorizer.Parse(request)
+				if !testCase.wantAdmission {
+					if responseError == nil {
+						t.Errorf("%s: a session of tenant %q was admitted to tenant %q", source, sessionToken.TenantId, fixedTenantId)
+					}
+					continue
+				}
+				if responseError != nil {
+					t.Fatalf("%s: parse: %+v", source, responseError)
+				}
+				if sessionToken.TenantId != testCase.wantTenantId || sessionToken.TenantName != fixedTenantName {
+					t.Errorf("%s: tenant %q (%q), want %q (%q)", source, sessionToken.TenantId, sessionToken.TenantName, testCase.wantTenantId, fixedTenantName)
+				}
+			}
+
+			// What a session of the manager says of its tenant, whichever service reads it.
+			_, payload, _, err := altshiftJws.Parse(mintedToken)
+			if err != nil {
+				t.Fatalf("jws parse: %v", err)
+			}
+			var claims session_claims.Claims
+			if err := json.Unmarshal(payload, &claims); err != nil {
+				t.Fatalf("json unmarshal: %v", err)
+			}
+			parsed, err := session_token.Parse(&claims)
+			if err != nil {
+				t.Fatalf("session token parse: %v", err)
+			}
+			if parsed.TenantId != testCase.wantTenantId {
+				t.Errorf("tenant id: got %q, want %q", parsed.TenantId, testCase.wantTenantId)
 			}
 		})
 	}
