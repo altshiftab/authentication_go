@@ -56,7 +56,8 @@ func WithOauthFlowDuration(oauthFlowDuration time.Duration) Option {
 
 // WithNonce has the authorization request carry a nonce, derived from the flow's code verifier, for
 // the provider to write into the ID token and the callback to compare. A provider that ignores one
-// is unaffected; callback_endpoint_config.WithRequireNonce refuses an ID token without it.
+// is unaffected; callback_endpoint_config.WithRequireNonce refuses an ID token without it, and
+// callback_endpoint_config.WithOidcIssuer does so with the issuer checks.
 func WithNonce(nonce bool) Option {
 	return func(config *Config) {
 		config.Nonce = nonce

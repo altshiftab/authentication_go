@@ -684,8 +684,7 @@ func newTenant(t *testing.T, c *central, clientId string, redirectUri string) *t
 	callback, err := callback_endpoint.New[*provider_claims.OidcClaims](
 		tenantCallbackPath,
 		callback_endpoint_config.WithPopOauthFlow(kept.pop),
-		callback_endpoint_config.WithRequireNonce(true),
-		callback_endpoint_config.WithIssuers(issuer),
+		callback_endpoint_config.WithOidcIssuer(issuer),
 	)
 	if err != nil {
 		t.Fatalf("callback endpoint new: %v", err)

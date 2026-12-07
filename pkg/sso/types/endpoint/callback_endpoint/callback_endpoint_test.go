@@ -713,6 +713,69 @@ func TestEndpoint_Issuers(t *testing.T) {
 	}
 }
 
+// TestEndpoint_OidcIssuer covers the issuer and the nonce held together, as an OpenID provider's
+// client sets them: a token is refused for either one missing or wrong.
+func TestEndpoint_OidcIssuer(t *testing.T) {
+	t.Parallel()
+
+	refused := func(detail string) *muxTesting.Args {
+		return &muxTesting.Args{
+			ExpectedStatusCode:    http.StatusBadRequest,
+			ExpectedProblemDetail: &problem_detail.Detail{Detail: detail},
+		}
+	}
+	const notThisSignIn = "The id token was not issued for this sign-in."
+	const invalidIdToken = "Invalid id token."
+
+	testCases := []struct {
+		name         string
+		code         string
+		issuer       string
+		clientConfig *altshiftOauth2Config.Config
+		args         *muxTesting.Args
+	}{
+		{
+			name:   "the provider's, with the flow's nonce",
+			code:   testing2.OauthNonceCode,
+			issuer: testing2.ProviderIssuer,
+			args: &muxTesting.Args{
+				ExpectedStatusCode: http.StatusSeeOther,
+				ExpectedHeaders:    [][2]string{{"Location", testing2.RedirectUrl}},
+			},
+		},
+		{name: "no nonce", code: testing2.OauthCode, issuer: testing2.ProviderIssuer, args: refused(notThisSignIn)},
+		{name: "another sign-in's nonce", code: testing2.OauthForeignNonceCode, issuer: testing2.ProviderIssuer, args: refused(notThisSignIn)},
+		{name: "another issuer", code: testing2.OauthNonceCode, issuer: "https://login.example.org", args: refused(invalidIdToken)},
+		{
+			name:         "another client's token",
+			code:         testing2.OauthNonceCode,
+			issuer:       testing2.ProviderIssuer,
+			clientConfig: clientConfigOf(t, "other-client"),
+			args:         refused(invalidIdToken),
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			clientConfig := testCase.clientConfig
+			if clientConfig == nil {
+				clientConfig = oauthConfig
+			}
+
+			runSignInWith[*testing2.ProviderClaims](
+				t,
+				clientConfig,
+				testing2.CodeVerifier,
+				testCase.code,
+				testCase.args,
+				callback_endpoint_config.WithOidcIssuer(testCase.issuer),
+			)
+		})
+	}
+}
+
 // TestEndpoint_InitializeIssuers covers refusing, when the endpoint is made ready, issuers it could
 // not hold a token to: an empty one, and a client of no id to hold the audience to.
 func TestEndpoint_InitializeIssuers(t *testing.T) {
@@ -724,11 +787,15 @@ func TestEndpoint_InitializeIssuers(t *testing.T) {
 		name         string
 		issuers      []string
 		clientConfig *altshiftOauth2Config.Config
+		// oidc gives the one issuer through WithOidcIssuer rather than WithIssuers.
+		oidc bool
 		// wantEmpty is the field of the empty error expected, and none for no error.
 		wantEmpty string
 	}{
 		{name: "an issuer", issuers: []string{testing2.ProviderIssuer}},
 		{name: "an empty issuer", issuers: []string{testing2.ProviderIssuer, ""}, wantEmpty: "issuer"},
+		{name: "an oidc issuer", issuers: []string{testing2.ProviderIssuer}, oidc: true},
+		{name: "an empty oidc issuer", issuers: []string{""}, oidc: true, wantEmpty: "issuer"},
 		{
 			name:         "a client of no id",
 			issuers:      []string{testing2.ProviderIssuer},
@@ -748,7 +815,10 @@ func TestEndpoint_InitializeIssuers(t *testing.T) {
 			}
 
 			var options []callback_endpoint_config.Option
-			if testCase.issuers != nil {
+			switch {
+			case testCase.oidc:
+				options = append(options, callback_endpoint_config.WithOidcIssuer(testCase.issuers[0]))
+			case testCase.issuers != nil:
 				options = append(options, callback_endpoint_config.WithIssuers(testCase.issuers...))
 			}
 

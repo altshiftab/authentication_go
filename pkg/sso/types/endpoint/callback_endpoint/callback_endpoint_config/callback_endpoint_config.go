@@ -191,9 +191,22 @@ func WithIssuers(issuers ...string) Option {
 
 // WithRequireNonce refuses an ID token without a nonce, for a provider asked for one with
 // login_endpoint_config.WithNonce. A provider that does not write one back -- Google and Microsoft
-// do, but only when asked -- is refused under it.
+// do, but only when asked -- is refused under it. WithOidcIssuer sets it with the issuer.
 func WithRequireNonce(requireNonce bool) Option {
 	return func(config *Config) {
 		config.RequireNonce = requireNonce
+	}
+}
+
+// WithOidcIssuer holds the endpoint to one OpenID provider asked for a nonce with
+// login_endpoint_config.WithNonce: every ID token must name issuer in "iss" and this client in
+// "aud", be unexpired, and carry the flow's nonce. It is WithIssuers(issuer) and
+// WithRequireNonce(true) in one, so that neither is left out: each alone leaves the other check off
+// with nothing to show for it, the sign-ins going through as before. An empty issuer is refused when
+// the endpoint is initialized, as WithIssuers' is.
+func WithOidcIssuer(issuer string) Option {
+	return func(config *Config) {
+		config.Issuers = []string{issuer}
+		config.RequireNonce = true
 	}
 }

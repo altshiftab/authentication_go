@@ -159,4 +159,16 @@ func TestOptions(t *testing.T) {
 			t.Errorf("require nonce by default: got true")
 		}
 	})
+
+	t.Run("with oidc issuer", func(t *testing.T) {
+		t.Parallel()
+
+		config := New(WithOidcIssuer("https://login.example.com"))
+		if want := []string{"https://login.example.com"}; !slices.Equal(config.Issuers, want) {
+			t.Errorf("issuers: got %q, want %q", config.Issuers, want)
+		}
+		if !config.RequireNonce {
+			t.Errorf("require nonce: got false")
+		}
+	})
 }
