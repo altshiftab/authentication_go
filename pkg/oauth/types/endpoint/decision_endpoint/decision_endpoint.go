@@ -41,8 +41,9 @@ import (
 
 const (
 	DefaultPath = "/oauth/authorize/decision"
-	// CodeLifetime is how long a code is good for: the client redeems it as it arrives.
-	CodeLifetime = time.Minute
+	// CodeLifetime is how long a code is good for: oauth.CodeLifetime, which every code is issued
+	// with.
+	CodeLifetime = oauth.CodeLifetime
 )
 
 type Endpoint struct {
@@ -125,20 +126,9 @@ func (e *Endpoint) Initialize(authorizer request_parser.RequestParser[*session_t
 			return e.refusedPage(ctx, sessionToken, authorizationRequest, http.StatusBadRequest, "The answer was neither to allow nor to deny.", "unknown decision")
 		}
 
-		code, err := oauth.NewSecret()
+		code, err := oauth.IssueAuthorizationCode(ctx, store, authorizationRequest, e.now())
 		if err != nil {
-			return nil, &response_error.ResponseError{ServerError: altshiftErrors.NewWithTrace(fmt.Errorf("new secret: %w", err))}
-		}
-		if err := store.InsertAuthorizationCode(ctx, oauth.HashSecret(code), &oauth.AuthorizationCode{
-			AccountId:     authorizationRequest.AccountId,
-			ClientId:      authorizationRequest.ClientId,
-			RedirectUri:   authorizationRequest.RedirectUri,
-			CodeChallenge: authorizationRequest.CodeChallenge,
-			Resource:      authorizationRequest.Resource,
-			Scope:         authorizationRequest.Scope,
-			ExpiresAt:     e.now().Add(CodeLifetime),
-		}); err != nil {
-			return nil, &response_error.ResponseError{ServerError: altshiftErrors.New(fmt.Errorf("store insert authorization code: %w", err))}
+			return nil, &response_error.ResponseError{ServerError: altshiftErrors.New(fmt.Errorf("issue authorization code: %w", err))}
 		}
 
 		slog.InfoContext(ctx, "An OAuth client was authorized.", e.Log.Attrs(append(

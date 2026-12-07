@@ -61,7 +61,9 @@ type harness struct {
 	verifier *access_token_parser.Parser
 }
 
-func newHarness(t *testing.T) *harness {
+// newHarness is the server of the flow, knowing beforehand a client of a site and an app, and the
+// clients given.
+func newHarness(t *testing.T, clients ...*client.Client) *harness {
 	t.Helper()
 
 	publicKey, privateKey, err := ed25519.GenerateKey(nil)
@@ -80,13 +82,13 @@ func newHarness(t *testing.T) *harness {
 	if err := register.Initialize(registrar); err != nil {
 		t.Fatalf("registration initialize: %v", err)
 	}
-	clients := client_resolver.New(nil, registrar,
-		&client.Client{Id: clientId, Name: "Test client", RedirectUris: []string{redirectUri}},
-		&client.Client{Id: appClientId, Name: "Vocab (Android)", RedirectUris: []string{appRedirectUri}},
-	)
+	resolver := client_resolver.New(nil, registrar, append([]*client.Client{
+		{Id: clientId, Name: "Test client", RedirectUris: []string{redirectUri}},
+		{Id: appClientId, Name: "Vocab (Android)", RedirectUris: []string{appRedirectUri}},
+	}, clients...)...)
 
 	authorize := authorize_endpoint.New()
-	if err := authorize.Initialize(testAuthorizer, issuer, clients, store, resources); err != nil {
+	if err := authorize.Initialize(testAuthorizer, issuer, resolver, store, resources); err != nil {
 		t.Fatalf("authorize initialize: %v", err)
 	}
 	decision := decision_endpoint.New()
@@ -662,5 +664,73 @@ func TestFlow_AppScheme(t *testing.T) {
 	})
 	if status != http.StatusOK {
 		t.Errorf("redeem: %d %+v", status, refused)
+	}
+}
+
+// A login of the operator's own, signing in through this one, is not asked about: the user is sent
+// back to it with a code at once, which it redeems as any client does. Answered anywhere but at its
+// https address, or registered by itself, it is asked about as any client is.
+func TestFlow_SkipConsent(t *testing.T) {
+	t.Parallel()
+
+	const (
+		loginId       = "https://login.acme.example.test"
+		loginCallback = "https://login.acme.example.test/callback"
+		loopback      = "http://127.0.0.1:8080/callback"
+		appScheme     = "se.example.acme:/callback"
+		// selfRegisteredId is a client that says it skips consent, and registered itself.
+		selfRegisteredId = "https://other.example.test"
+	)
+
+	h := newHarness(t,
+		&client.Client{Id: loginId, Name: "Acme's login", RedirectUris: []string{loginCallback, loopback, appScheme}, SkipConsent: true},
+		&client.Client{Id: selfRegisteredId, Name: "Other", RedirectUris: []string{"https://other.example.test/callback"}, SkipConsent: true, SelfRegistered: true},
+	)
+
+	authorize := func(clientId string, redirectUri string) *reply {
+		query := url.Values{
+			"response_type": {"code"}, "client_id": {clientId}, "redirect_uri": {redirectUri}, "state": {"a-state"},
+			"code_challenge": {pkce.ChallengeS256(verifier)}, "code_challenge_method": {"S256"}, "resource": {resource},
+		}
+		return h.do(t, http.MethodGet, authorize_endpoint.DefaultPath+"?"+query.Encode(), accountId, nil)
+	}
+
+	sent := authorize(loginId, loginCallback)
+	location, err := url.Parse(sent.header.Get("Location"))
+	if err != nil || sent.status != http.StatusSeeOther || location.Host != "login.acme.example.test" || location.Path != "/callback" ||
+		location.Query().Get("state") != "a-state" || location.Query().Get("iss") != issuer || location.Query().Get("code") == "" {
+		t.Fatalf("authorize: %d %q %s", sent.status, sent.header.Get("Location"), sent.body)
+	}
+	if cacheControl := sent.header.Get("Cache-Control"); cacheControl != "no-store" {
+		t.Errorf("authorize: cache control %q", cacheControl)
+	}
+
+	status, issued, refused := h.token(t, url.Values{
+		"grant_type": {"authorization_code"}, "code": {location.Query().Get("code")}, "client_id": {loginId},
+		"redirect_uri": {loginCallback}, "code_verifier": {verifier}, "resource": {resource},
+	})
+	if status != http.StatusOK || issued.AccessToken == "" {
+		t.Fatalf("redeem: %d %+v", status, refused)
+	}
+
+	testCases := []struct {
+		name        string
+		clientId    string
+		redirectUri string
+	}{
+		{name: "at a loopback address", clientId: loginId, redirectUri: loopback},
+		{name: "at an app's scheme", clientId: loginId, redirectUri: appScheme},
+		{name: "registered by itself", clientId: selfRegisteredId, redirectUri: "https://other.example.test/callback"},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			asked := authorize(testCase.clientId, testCase.redirectUri)
+			if asked.status != http.StatusOK || asked.header.Get("Location") != "" || !requestIdPattern.MatchString(asked.body) {
+				t.Errorf("%s: got %d %q, want the consent page", testCase.name, asked.status, asked.header.Get("Location"))
+			}
+		})
 	}
 }

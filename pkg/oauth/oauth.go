@@ -15,9 +15,14 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"net/url"
 	"slices"
 	"time"
+
+	altshiftErrors "github.com/altshiftab/utils_go/pkg/errors"
+	"github.com/altshiftab/utils_go/pkg/errors/types/nil_error"
+	"github.com/altshiftab/utils_go/pkg/utils"
 )
 
 // Resource is what an access token may be issued for: an app's protected resource, named by its
@@ -74,6 +79,9 @@ type AuthorizationRequest struct {
 	Scope         string
 	ExpiresAt     time.Time
 }
+
+// CodeLifetime is how long an authorization code is good for: the client redeems it as it arrives.
+const CodeLifetime = time.Minute
 
 // AuthorizationCode is what an authorization code stands for, held under the code's hash until
 // it is redeemed.
@@ -173,6 +181,38 @@ func AuthorizationResponseUrl(redirectUri string, issuer string, parameters map[
 	u.RawQuery = query.Encode()
 
 	return u.String(), nil
+}
+
+// IssueAuthorizationCode answers the request with a code: a new secret, kept in the store under its
+// hash as standing for what the request asked, good for CodeLifetime from now. The user's answer to
+// the consent page and a request of a client that asks no consent are answered alike by it, so a
+// code stands for the same whichever way it was issued.
+func IssueAuthorizationCode(ctx context.Context, store Store, request *AuthorizationRequest, now time.Time) (string, error) {
+	if utils.IsNil(store) {
+		return "", altshiftErrors.NewWithTrace(nil_error.New("store"))
+	}
+	if request == nil {
+		return "", altshiftErrors.NewWithTrace(nil_error.New("authorization request"))
+	}
+
+	code, err := NewSecret()
+	if err != nil {
+		return "", altshiftErrors.NewWithTrace(fmt.Errorf("new secret: %w", err))
+	}
+
+	if err := store.InsertAuthorizationCode(ctx, HashSecret(code), &AuthorizationCode{
+		AccountId:     request.AccountId,
+		ClientId:      request.ClientId,
+		RedirectUri:   request.RedirectUri,
+		CodeChallenge: request.CodeChallenge,
+		Resource:      request.Resource,
+		Scope:         request.Scope,
+		ExpiresAt:     now.Add(CodeLifetime),
+	}); err != nil {
+		return "", altshiftErrors.New(fmt.Errorf("store insert authorization code: %w", err), request.ClientId)
+	}
+
+	return code, nil
 }
 
 // NewSecret is a value the server hands out to be presented back -- a code or a refresh token: 32

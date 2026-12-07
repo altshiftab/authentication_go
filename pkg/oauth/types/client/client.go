@@ -17,6 +17,17 @@ type Client struct {
 	// SelfRegistered is a client that registered itself (RFC 7591): its name is what it called
 	// itself, which nothing checks, and its id says nothing of who it is.
 	SelfRegistered bool
+	// SkipConsent is a client the service's operator answers for, such as a login of its own that
+	// signs in through this one: the user is not asked whether it may act for them, and is sent back
+	// to it with a code as soon as they are known. Only where it is answered at an https address,
+	// which is the client's alone; one at a loopback address or an app's own scheme could be any
+	// program on the user's machine, and the user is asked as for any client.
+	//
+	// It is for a client registered beforehand in code alone. One that registered itself, or that
+	// is known by its metadata document, is built field by field from what it said of itself and
+	// never has it; the authorize endpoint asks the user of a self-registered client whatever it
+	// says.
+	SkipConsent bool
 }
 
 // AllowsRedirectUri says whether the client may be sent back to the URI.

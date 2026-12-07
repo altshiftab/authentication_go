@@ -7,6 +7,10 @@
 // page and never redirected to, since sending the user to an address that is no client's would make
 // the server an open redirector; anything else is sent back to the client as an OAuth error. What
 // passes is held until the user answers the consent page.
+//
+// A client the service's operator answers for -- a login of its own signing in through this one --
+// is not asked about: where it is registered with client.Client.SkipConsent and answered at an https
+// address, the user is sent back to it with a code at once, and a line in the audit log says so.
 package authorize_endpoint
 
 import (
@@ -16,9 +20,11 @@ import (
 	"github.com/altshiftab/authentication_go/pkg/log_options"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
+	"github.com/altshiftab/authentication_go/pkg/log_masking"
 	"github.com/altshiftab/authentication_go/pkg/oauth"
 	"github.com/altshiftab/authentication_go/pkg/oauth/types/client"
 	"github.com/altshiftab/authentication_go/pkg/oauth/types/endpoint/decision_endpoint"
@@ -37,7 +43,9 @@ import (
 	muxResponse "github.com/altshiftab/utils_go/pkg/http/mux/types/response"
 	"github.com/altshiftab/utils_go/pkg/http/mux/types/response_error"
 	muxUtils "github.com/altshiftab/utils_go/pkg/http/mux/utils"
+	"github.com/altshiftab/utils_go/pkg/http/types/http_context_extractor/http_context_extractor_config"
 	altshiftReflect "github.com/altshiftab/utils_go/pkg/reflect"
+	"github.com/altshiftab/utils_go/pkg/schema"
 	"github.com/altshiftab/utils_go/pkg/utils"
 )
 
@@ -61,6 +69,8 @@ type UrlInput struct {
 }
 
 var urlInputParser = query_extractor.New[*UrlInput](query_extractor_config.WithAllowAdditionalParameters(true))
+
+var _ log_masking.Masker = (*Endpoint)(nil)
 
 // ClientResolver is how the endpoint knows a client.
 type ClientResolver interface {
@@ -168,7 +178,7 @@ func (e *Endpoint) Initialize(
 		}
 		scope := strings.Join(scopes, " ")
 
-		requestId, err := store.InsertAuthorizationRequest(ctx, &oauth.AuthorizationRequest{
+		authorizationRequest := &oauth.AuthorizationRequest{
 			AccountId:     sessionToken.SubjectId,
 			ClientId:      resolved.Id,
 			ClientName:    resolved.Name,
@@ -178,7 +188,29 @@ func (e *Endpoint) Initialize(
 			Resource:      resource.Url,
 			Scope:         scope,
 			ExpiresAt:     e.now().Add(RequestLifetime),
-		})
+		}
+
+		if skipsConsent(resolved, input.RedirectUri) {
+			code, err := oauth.IssueAuthorizationCode(ctx, store, authorizationRequest, e.now())
+			if err != nil {
+				return nil, &response_error.ResponseError{ServerError: altshiftErrors.New(fmt.Errorf("issue authorization code: %w", err))}
+			}
+
+			slog.InfoContext(ctx, "An OAuth client the service answers for was authorized without asking the user.", e.Log.Attrs(
+				e.Log.Event([]string{log_options.CategoryAuthentication}, []string{log_options.TypeStart}, "oauth_authorization", log_options.OutcomeSuccess, ""),
+				slog.Group("user", slog.String("id", sessionToken.SubjectId)),
+				slog.Group("oauth",
+					slog.String("client_id", resolved.Id),
+					slog.String("resource", resource.Url),
+					slog.String("scope", scope),
+					slog.Bool("consent_skipped", true),
+				),
+			)...)
+
+			return redirect(input.RedirectUri, issuer, map[string]string{"code": code, "state": input.State})
+		}
+
+		requestId, err := store.InsertAuthorizationRequest(ctx, authorizationRequest)
 		if err != nil {
 			return nil, &response_error.ResponseError{ServerError: altshiftErrors.New(fmt.Errorf("store insert authorization request: %w", err))}
 		}
@@ -204,6 +236,22 @@ func (e *Endpoint) Initialize(
 	e.Initialized = true
 
 	return nil
+}
+
+// skipsConsent says whether the user is sent back to the client without being asked: a client
+// registered to skip it, that did not register itself, answered at an https address. See
+// client.Client.SkipConsent.
+func skipsConsent(resolved *client.Client, redirectUri string) bool {
+	if resolved == nil || !resolved.SkipConsent || resolved.SelfRegistered {
+		return false
+	}
+
+	parsed, err := url.Parse(redirectUri)
+	if err != nil || parsed == nil {
+		return false
+	}
+
+	return parsed.Scheme == "https" && parsed.Host != ""
 }
 
 // refusedPage refuses a request that cannot be sent back to its client.
@@ -233,6 +281,24 @@ func redirect(redirectUri string, issuer string, parameters map[string]string) (
 			{Name: "Cache-Control", Value: "no-store", Overwrite: true},
 		},
 	}, nil
+}
+
+// MaskedUrlParams is what of the request's URL the log masks: the state and the nonce the client
+// will hold the answer to. A login signing in through this one derives its nonce from its code
+// verifier, and the access log writes the URL of every request.
+func (e *Endpoint) MaskedUrlParams() []*schema.Url {
+	return []*schema.Url{{Path: e.Path, Query: "state&nonce"}}
+}
+
+// MaskedBodyFields is nothing: the request has no body.
+func (e *Endpoint) MaskedBodyFields() (*log_masking.BodyFields, error) {
+	return nil, nil
+}
+
+// MaskedHeaders is the response's Location, which carries the authorization code to a client the
+// user is not asked about.
+func (e *Endpoint) MaskedHeaders() []*http_context_extractor_config.MaskedHeader {
+	return []*http_context_extractor_config.MaskedHeader{{Url: &schema.Url{Path: e.Path}, Headers: []string{"Location"}}}
 }
 
 // New makes the endpoint. Its options are log_options' own, there being nothing else about the

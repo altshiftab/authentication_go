@@ -80,14 +80,16 @@ func TestRegistrar_Register(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || registered == nil || issuedAt == 0 || !registered.SelfRegistered || !strings.HasPrefix(registered.Id, IdPrefix) {
+			// A client that registered itself is never one the user is not asked about.
+			if err != nil || registered == nil || issuedAt == 0 || !registered.SelfRegistered || registered.SkipConsent ||
+				!strings.HasPrefix(registered.Id, IdPrefix) {
 				t.Fatalf("%s: %+v, %v", testCase.name, registered, err)
 			}
 
 			// The id is all there is: read back, it is the client registered.
 			resolved, err := registrar.Resolve(registered.Id)
 			if err != nil || resolved == nil || resolved.Name != registered.Name || len(resolved.RedirectUris) != len(testCase.metadata.RedirectUris) ||
-				!resolved.SelfRegistered || !resolved.AllowsRedirectUri(testCase.metadata.RedirectUris[0]) {
+				!resolved.SelfRegistered || resolved.SkipConsent || !resolved.AllowsRedirectUri(testCase.metadata.RedirectUris[0]) {
 				t.Errorf("%s: resolved %+v, %v", testCase.name, resolved, err)
 			}
 		})

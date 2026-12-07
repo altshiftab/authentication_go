@@ -1,9 +1,12 @@
 package oauth
 
 import (
+	"context"
+	"errors"
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestFindResource(t *testing.T) {
@@ -121,4 +124,93 @@ func TestSecrets(t *testing.T) {
 	if string(HashSecret(first)) != string(HashSecret(again)) {
 		t.Error("a secret hashes differently each time")
 	}
+}
+
+var errStore = errors.New("the store failed")
+
+// codeStore is a store that keeps the one code it is given, or fails to.
+type codeStore struct {
+	Store
+	err      error
+	codeHash []byte
+	code     *AuthorizationCode
+}
+
+func (s *codeStore) InsertAuthorizationCode(_ context.Context, codeHash []byte, code *AuthorizationCode) error {
+	if s.err != nil {
+		return s.err
+	}
+	s.codeHash, s.code = codeHash, code
+	return nil
+}
+
+func TestIssueAuthorizationCode(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	request := &AuthorizationRequest{
+		Id:            "a-request",
+		AccountId:     "an-account",
+		ClientId:      "https://login.acme.example.test",
+		ClientName:    "Acme's login",
+		RedirectUri:   "https://login.acme.example.test/callback",
+		State:         "a-state",
+		CodeChallenge: "a-challenge",
+		Resource:      "https://vocab.example.test/mcp",
+		Scope:         "vocab",
+		ExpiresAt:     now.Add(5 * time.Minute),
+	}
+
+	testCases := []struct {
+		name    string
+		store   *codeStore
+		request *AuthorizationRequest
+		wantErr error
+	}{
+		{name: "issued", store: &codeStore{}, request: request},
+		{name: "the store failing", store: &codeStore{err: errStore}, request: request, wantErr: errStore},
+		{name: "no request", store: &codeStore{}},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			code, err := IssueAuthorizationCode(t.Context(), testCase.store, testCase.request, now)
+			if testCase.request == nil || testCase.wantErr != nil {
+				if err == nil || code != "" || (testCase.wantErr != nil && !errors.Is(err, testCase.wantErr)) {
+					t.Errorf("%s: got %q, %v, want the error %v", testCase.name, code, err, testCase.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("%s: issue authorization code: %v", testCase.name, err)
+			}
+
+			// Kept under its hash, never as itself, standing for what was asked.
+			if len(code) != 43 || string(testCase.store.codeHash) != string(HashSecret(code)) {
+				t.Errorf("%s: code %q kept under %x", testCase.name, code, testCase.store.codeHash)
+			}
+			want := &AuthorizationCode{
+				AccountId:     request.AccountId,
+				ClientId:      request.ClientId,
+				RedirectUri:   request.RedirectUri,
+				CodeChallenge: request.CodeChallenge,
+				Resource:      request.Resource,
+				Scope:         request.Scope,
+				ExpiresAt:     now.Add(CodeLifetime),
+			}
+			if got := testCase.store.code; got == nil || *got != *want {
+				t.Errorf("%s: kept %+v, want %+v", testCase.name, got, want)
+			}
+		})
+	}
+
+	t.Run("no store", func(t *testing.T) {
+		t.Parallel()
+
+		if code, err := IssueAuthorizationCode(t.Context(), nil, request, now); err == nil || code != "" {
+			t.Errorf("got %q, %v, want an error", code, err)
+		}
+	})
 }

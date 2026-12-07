@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/altshiftab/authentication_go/pkg/oauth"
+	"github.com/altshiftab/authentication_go/pkg/oauth/types/client"
 	"github.com/altshiftab/authentication_go/pkg/oauth/types/client_resolver"
 	"github.com/altshiftab/authentication_go/pkg/oauth/types/memory_store"
 	"github.com/altshiftab/authentication_go/pkg/session/types/session_token"
@@ -51,5 +52,63 @@ func TestEndpoint_Initialize(t *testing.T) {
 				t.Errorf("%s: endpoint %+v", testCase.name, endpoint)
 			}
 		})
+	}
+}
+
+func TestSkipsConsent(t *testing.T) {
+	t.Parallel()
+
+	const login = "https://login.acme.example.test/callback"
+
+	testCases := []struct {
+		name        string
+		client      *client.Client
+		redirectUri string
+		want        bool
+	}{
+		{name: "a client that skips it, at https", client: &client.Client{SkipConsent: true}, redirectUri: login, want: true},
+		{name: "a client that does not", client: &client.Client{}, redirectUri: login},
+		// Whatever it says of itself, which is nothing anyone vouches for.
+		{name: "a client that registered itself", client: &client.Client{SkipConsent: true, SelfRegistered: true}, redirectUri: login},
+		// Any program on the machine could be listening there.
+		{name: "at a loopback address", client: &client.Client{SkipConsent: true}, redirectUri: "http://127.0.0.1:8080/callback"},
+		{name: "at localhost", client: &client.Client{SkipConsent: true}, redirectUri: "http://localhost:8080/callback"},
+		// Any app could claim the scheme.
+		{name: "at an app's scheme", client: &client.Client{SkipConsent: true}, redirectUri: "se.example.acme:/callback"},
+		{name: "at plain http", client: &client.Client{SkipConsent: true}, redirectUri: "http://login.acme.example.test/callback"},
+		{name: "at https with no host", client: &client.Client{SkipConsent: true}, redirectUri: "https:/callback"},
+		{name: "at no address", client: &client.Client{SkipConsent: true}},
+		{name: "at an address not understood", client: &client.Client{SkipConsent: true}, redirectUri: "https://login.acme.example.test/%zz"},
+		{name: "no client", redirectUri: login},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := skipsConsent(testCase.client, testCase.redirectUri); got != testCase.want {
+				t.Errorf("%s: got %v, want %v", testCase.name, got, testCase.want)
+			}
+		})
+	}
+}
+
+// The state and nonce of the request, and the Location that carries a code to a client not asked
+// about, are kept out of the log.
+func TestEndpoint_Masks(t *testing.T) {
+	t.Parallel()
+
+	endpoint := New()
+
+	urlParams := endpoint.MaskedUrlParams()
+	if len(urlParams) != 1 || urlParams[0] == nil || urlParams[0].Path != DefaultPath || urlParams[0].Query != "state&nonce" {
+		t.Errorf("masked url params %+v", urlParams)
+	}
+	headers := endpoint.MaskedHeaders()
+	if len(headers) != 1 || headers[0].Url == nil || headers[0].Url.Path != DefaultPath || len(headers[0].Headers) != 1 || headers[0].Headers[0] != "Location" {
+		t.Errorf("masked headers %+v", headers)
+	}
+	if bodyFields, err := endpoint.MaskedBodyFields(); err != nil || bodyFields != nil {
+		t.Errorf("masked body fields %+v, %v", bodyFields, err)
 	}
 }

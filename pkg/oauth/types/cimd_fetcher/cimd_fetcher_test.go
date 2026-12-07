@@ -67,6 +67,14 @@ func TestFetcher_Fetch(t *testing.T) {
 	}{
 		{name: "a document", clientId: clientId, status: http.StatusOK, body: validDocument, wantName: "Claude"},
 		{
+			// What a document says of itself is the client's word: it cannot have the user not asked.
+			name:     "a document saying the user need not be asked",
+			clientId: clientId,
+			status:   http.StatusOK,
+			body:     `{"client_id":"` + clientId + `","client_name":"Claude","redirect_uris":["https://claude.ai/api/mcp/auth_callback"],"skip_consent":true,"SkipConsent":true}`,
+			wantName: "Claude",
+		},
+		{
 			name:     "a document with no name is called by its id",
 			clientId: clientId,
 			status:   http.StatusOK,
@@ -143,7 +151,8 @@ func TestFetcher_Fetch(t *testing.T) {
 			if err != nil {
 				t.Fatalf("%s: fetch: %v", testCase.name, err)
 			}
-			if fetched == nil || fetched.Id != testCase.clientId || fetched.Name != testCase.wantName || len(fetched.RedirectUris) != 1 {
+			if fetched == nil || fetched.Id != testCase.clientId || fetched.Name != testCase.wantName || len(fetched.RedirectUris) != 1 ||
+				fetched.SkipConsent {
 				t.Errorf("%s: got %+v", testCase.name, fetched)
 			}
 		})
