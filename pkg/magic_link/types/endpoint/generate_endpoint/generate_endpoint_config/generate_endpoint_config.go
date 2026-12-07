@@ -35,6 +35,8 @@ type MessageBuilder func(toAddress *mail.Address, linkUrl *url.URL, expiresAt ti
 
 type SubjectBuilder func(acceptLanguage *altshiftHttpTypes.AcceptLanguage) string
 
+// AccountChecker says whether a link may be sent to the address. Where the request names where the
+// link sends them, ctx carries it, as session_manager.ReturnUrlFromContext reads it.
 type AccountChecker func(ctx context.Context, emailAddress string) (bool, error)
 
 type Config struct {

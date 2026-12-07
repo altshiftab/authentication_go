@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"slices"
 	"testing"
@@ -691,6 +692,131 @@ func TestEndpoint_RecordsProviderMethods(t *testing.T) {
 			if len(recorded) != 1 || recorded[0] == nil || recorded[0].EmailAddress != ssoTesting.EmailAddress ||
 				!slices.Equal(recorded[0].MethodReferences, testCase.wantMethods) {
 				t.Errorf("%s: recorded %+v, want %s and %q", testCase.name, recorded, ssoTesting.EmailAddress, testCase.wantMethods)
+			}
+		})
+	}
+}
+
+// signInToken is an ID token for the test account, minted afresh for each sign-in.
+func signInToken(t *testing.T) string {
+	t.Helper()
+
+	token := altshiftJwtToken.Token{
+		Header: map[string]any{"typ": "JWT", "kid": ssoTesting.KeyId},
+		Payload: map[string]any{
+			"iss":           testIssuer,
+			"aud":           testAudience,
+			"exp":           time.Now().Add(10 * time.Minute).Unix(),
+			"verified":      true,
+			"email_address": ssoTesting.EmailAddress,
+		},
+	}
+	tokenString, err := token.Encode(idTokenMethod)
+	if err != nil {
+		t.Fatalf("token encode: %v", err)
+	}
+	return tokenString
+}
+
+// The return URL a page names is held to the service's registered domain and an https scheme, and
+// handed to the session manager for a sign-in by an address with no account; an endpoint that names
+// no domain takes no query at all, as before.
+func TestEndpoint_ReturnUrl(t *testing.T) {
+	t.Parallel()
+
+	const returnUrl = "https://login.example.com/oauth/authorize?client_id=a&state=b"
+
+	testCases := []struct {
+		name          string
+		domain        string
+		query         string
+		wantStatus    int
+		wantDetail    string
+		wantErrors    []any
+		wantReturnUrl string
+	}{
+		{name: "a return URL under the domain", domain: "example.com", query: "?redirect=" + url.QueryEscape(returnUrl), wantStatus: http.StatusNoContent, wantReturnUrl: returnUrl},
+		{name: "no return URL", domain: "example.com", wantStatus: http.StatusNoContent},
+		{name: "an empty return URL", domain: "example.com", query: "?redirect=", wantStatus: http.StatusNoContent},
+		{
+			name: "a return URL under another domain", domain: "example.com", query: "?redirect=" + url.QueryEscape("https://example.org/"),
+			wantStatus: http.StatusBadRequest, wantDetail: "The url hostname does not match any allowed domain.",
+		},
+		{
+			name: "a return URL of http", domain: "example.com", query: "?redirect=" + url.QueryEscape("http://login.example.com/"),
+			wantStatus: http.StatusBadRequest, wantDetail: "The url scheme is not allowed.",
+		},
+		{
+			name: "a return URL of javascript", domain: "example.com", query: "?redirect=" + url.QueryEscape("javascript://example.com/%0aalert(1)"),
+			wantStatus: http.StatusBadRequest, wantDetail: "The url scheme is not allowed.",
+		},
+		{name: "http on this machine", domain: "localhost", query: "?redirect=" + url.QueryEscape("http://localhost:8080/"), wantStatus: http.StatusNoContent, wantReturnUrl: "http://localhost:8080/"},
+		{
+			name: "another parameter", domain: "example.com", query: "?other=1", wantStatus: http.StatusBadRequest, wantDetail: "Bad query.",
+			wantErrors: []any{"validation error: unknown parameter: other"},
+		},
+		{
+			name: "no domain, and a return URL", query: "?redirect=" + url.QueryEscape(returnUrl), wantStatus: http.StatusBadRequest, wantDetail: "Bad query.",
+			wantErrors: []any{"validation error: unknown parameter: redirect"},
+		},
+		{name: "no domain, and no query", wantStatus: http.StatusNoContent},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			recorder, err := ssoTesting.NewUnknownAddressRecorder(sessionManager)
+			if err != nil {
+				t.Fatalf("%s: new unknown address recorder: %v", testCase.name, err)
+			}
+
+			var options []id_token_endpoint_config.Option
+			if testCase.domain != "" {
+				options = append(options, id_token_endpoint_config.WithReturnUrlDomain(testCase.domain))
+			}
+			testEndpoint, err := New[*ssoTesting.ProviderClaims](defaultPath, options...)
+			if err != nil {
+				t.Fatalf("%s: new endpoint: %v", testCase.name, err)
+			}
+			if err := testEndpoint.Initialize(idTokenAuthenticator, recorder.Manager, testAudience, testIssuers); err != nil {
+				t.Fatalf("%s: initialize: %v", testCase.name, err)
+			}
+
+			mux := &muxPkg.Mux{}
+			mux.Add(testEndpoint.Endpoint.Endpoint)
+			httpServer := httptest.NewServer(mux)
+			defer httpServer.Close()
+
+			args := &muxTesting.Args{
+				Path:               testEndpoint.Path + testCase.query,
+				Method:             testEndpoint.Method,
+				Headers:            [][2]string{{"Authorization", "Bearer " + signInToken(t)}},
+				ExpectedStatusCode: testCase.wantStatus,
+			}
+			if testCase.wantStatus == http.StatusNoContent {
+				args.ExpectedHeaders = [][2]string{{ssoTesting.UnknownAddressSignInHeader, "answered"}}
+			} else {
+				args.ExpectedHeadersNotPresent = []string{ssoTesting.UnknownAddressSignInHeader, "Set-Cookie"}
+				args.ExpectedProblemDetail = &problem_detail.Detail{Detail: testCase.wantDetail}
+				if testCase.wantErrors != nil {
+					args.ExpectedProblemDetail.Extension = map[string]any{"errors": testCase.wantErrors}
+				}
+			}
+			muxTesting.TestArgs(t, args, httpServer.URL)
+
+			recorded := recorder.Recorded()
+			if testCase.wantStatus != http.StatusNoContent {
+				if len(recorded) != 0 {
+					t.Errorf("%s: handed %+v, want nothing", testCase.name, recorded)
+				}
+				return
+			}
+			if len(recorded) != 1 || recorded[0] == nil {
+				t.Fatalf("%s: handed %+v, want one sign-in", testCase.name, recorded)
+			}
+			if got := recorded[0].ReturnUrl; got != testCase.wantReturnUrl {
+				t.Errorf("%s: return url %q, want %q", testCase.name, got, testCase.wantReturnUrl)
 			}
 		})
 	}

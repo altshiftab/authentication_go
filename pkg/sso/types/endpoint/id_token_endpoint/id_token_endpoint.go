@@ -26,10 +26,13 @@ import (
 	"github.com/altshiftab/utils_go/pkg/http/mux/types/body_loader/body_setting"
 	"github.com/altshiftab/utils_go/pkg/http/mux/types/endpoint"
 	"github.com/altshiftab/utils_go/pkg/http/mux/types/endpoint/initialization_endpoint"
+	"github.com/altshiftab/utils_go/pkg/http/mux/types/request_parser"
 	"github.com/altshiftab/utils_go/pkg/http/mux/types/request_parser/adapter"
 	"github.com/altshiftab/utils_go/pkg/http/mux/types/request_parser/query_extractor"
 	"github.com/altshiftab/utils_go/pkg/http/mux/types/request_parser/token_header_extractor"
 	"github.com/altshiftab/utils_go/pkg/http/mux/types/request_parser/token_header_extractor/token_header_extractor_config"
+	"github.com/altshiftab/utils_go/pkg/http/mux/types/request_parser/url_allower"
+	"github.com/altshiftab/utils_go/pkg/http/mux/types/request_parser/url_allower/url_allower_config"
 	muxResponse "github.com/altshiftab/utils_go/pkg/http/mux/types/response"
 	"github.com/altshiftab/utils_go/pkg/http/mux/types/response_error"
 	"github.com/altshiftab/utils_go/pkg/http/mux/utils"
@@ -43,6 +46,7 @@ import (
 	"github.com/altshiftab/utils_go/pkg/json/jose/jwt/types/claims/registered_claims"
 	"github.com/altshiftab/utils_go/pkg/json/jose/jwt/types/validator/registered_claims_validator"
 	"github.com/altshiftab/utils_go/pkg/json/jose/jwt/types/validator/setting"
+	altshiftNet "github.com/altshiftab/utils_go/pkg/net"
 	"github.com/altshiftab/utils_go/pkg/schema"
 )
 
@@ -55,6 +59,60 @@ type Endpoint[T provider_claims.ProviderClaims] struct {
 	// Log is what the sign-in's line and the request log say about the person signing in, and what
 	// the service adds to them; see id_token_endpoint_config.WithLog.
 	Log *log_options.Config
+
+	// ReturnUrlDomain, where set, has the endpoint take an optional "redirect" query parameter
+	// under it; see id_token_endpoint_config.WithReturnUrlDomain.
+	ReturnUrlDomain string
+}
+
+// UrlInput is the endpoint's query where it takes a return URL: where the browser goes once signed
+// in, if the page says.
+type UrlInput struct {
+	RedirectUrl string `json:"redirect,omitzero"`
+}
+
+func (u *UrlInput) URL() string {
+	return u.RedirectUrl
+}
+
+// returnUrlParser is the query's return URL held to the allower, or an empty UrlInput where the
+// query names none: the allower alone refuses a URL that is empty.
+type returnUrlParser struct {
+	query   request_parser.RequestParser[*UrlInput]
+	allower *url_allower.Parser[*UrlInput]
+}
+
+func (p *returnUrlParser) Parse(request *http.Request) (*UrlInput, *response_error.ResponseError) {
+	input, responseError := p.query.Parse(request)
+	if responseError != nil {
+		return nil, responseError
+	}
+	if input == nil {
+		return nil, &response_error.ResponseError{
+			ServerError: altshiftErrors.NewWithTrace(nil_error.New("url input")),
+		}
+	}
+	if input.RedirectUrl == "" {
+		return input, nil
+	}
+
+	if _, responseError := p.allower.Parse(request); responseError != nil {
+		return nil, responseError
+	}
+
+	return input, nil
+}
+
+func newReturnUrlParser(domain string) *returnUrlParser {
+	query := query_extractor.New[*UrlInput]()
+	return &returnUrlParser{
+		query: query,
+		allower: url_allower.New(
+			query,
+			url_allower_config.WithAllowLocalhost(altshiftNet.IsLocalhost(domain)),
+			url_allower_config.WithAllowedRegisteredDomains([]string{domain}),
+		),
+	}
 }
 
 var idTokenHeaderExtractor = token_header_extractor.New(
@@ -108,8 +166,22 @@ func (e *Endpoint[T]) Initialize(
 		},
 	}
 
+	takesReturnUrl := e.ReturnUrlDomain != ""
+	if takesReturnUrl {
+		e.UrlParser = adapter.New(newReturnUrlParser(e.ReturnUrlDomain))
+	}
+
 	e.Handler = func(request *http.Request, _ []byte) (*muxResponse.Response, *response_error.ResponseError) {
 		ctx := request.Context()
+
+		var returnUrl string
+		if takesReturnUrl {
+			urlInput, responseError := utils.GetServerNonZeroParsedRequestUrl[*UrlInput](ctx)
+			if responseError != nil {
+				return nil, responseError
+			}
+			returnUrl = urlInput.RedirectUrl
+		}
 
 		idToken, responseError := utils.GetServerNonZeroParsedRequestHeaders[string](ctx)
 		if responseError != nil {
@@ -280,8 +352,16 @@ func (e *Endpoint[T]) Initialize(
 
 		idTokenHash := sha256.Sum256([]byte(idToken))
 
+		// Where the sign-in leads is told the session manager only for a sign-in by an address
+		// with no account, which the service may answer by it; an account's session is the same
+		// wherever the browser goes next.
+		sessionCtx := ctx
+		if returnUrl != "" {
+			sessionCtx = session_manager.ContextWithReturnUrl(ctx, returnUrl)
+		}
+
 		response, responseError := sessionManager.CreateSession(
-			ctx,
+			sessionCtx,
 			authentication_method.Sso,
 			strings.ToLower(emailAddress),
 			idTokenHash[:],
@@ -322,10 +402,12 @@ func New[T provider_claims.ProviderClaims](path string, options ...id_token_endp
 		},
 		RequireOrganization: config.RequireOrganization,
 		Log:                 config.Log,
+		ReturnUrlDomain:     config.ReturnUrlDomain,
 	}, nil
 }
 
-// MaskedUrlParams is empty: the token is sent in a header, not the URL.
+// MaskedUrlParams is empty: the token is sent in a header, not the URL, and the return URL, where
+// the endpoint takes one, is the service's own address, as the login endpoint's is.
 func (e *Endpoint[T]) MaskedUrlParams() []*schema.Url {
 	return nil
 }

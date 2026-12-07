@@ -253,9 +253,13 @@ func TestStore_AccountlessRefusals(t *testing.T) {
 
 // An accountless code holds someone's address, of whom the service keeps nothing else, and one never
 // redeemed is cleared by the next code issued or redeemed, rather than waiting for its own.
+//
+// Not parallel, nor are its cases: every accountless store clears every expired code of the shared
+// database, so another test's store could clear this one's before it is counted, or clear it in place
+// of the step this one checks. Non-parallel tests run before the package's parallel ones resume.
+//
+//nolint:paralleltest // Every accountless store clears the shared database's expired codes.
 func TestStore_AccountlessExpiredCleared(t *testing.T) {
-	t.Parallel()
-
 	db := apiKeyTesting.Db(t)
 	store, err := New(db, postgres_store_config.WithIdentity(true), postgres_store_config.WithAccountless(true))
 	if err != nil {
@@ -300,8 +304,6 @@ func TestStore_AccountlessExpiredCleared(t *testing.T) {
 
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
-			t.Parallel()
-
 			expiredHash := oauth.HashSecret(rand.Text())
 			if err := store.InsertAuthorizationCode(t.Context(), expiredHash, newCode(time.Now().Add(-time.Second))); err != nil {
 				t.Fatalf("%s: insert expired: %v", testCase.name, err)

@@ -93,6 +93,8 @@ const (
 
 	// errorInvalidScope is the error for a scope the client may not have (RFC 6749 section 4.1.2.1).
 	errorInvalidScope = "invalid_scope"
+	// errorAccessDenied is what a resolver's refusal that names no error is sent back as.
+	errorAccessDenied = "access_denied"
 
 	// parameterState is the parameter the client's state is sent back in.
 	parameterState = "state"
@@ -141,7 +143,7 @@ type Subject struct {
 
 // RefusalError is a resolver's refusal of a request, sent back to the client as an OAuth error.
 type RefusalError struct {
-	// ErrorCode is the OAuth error, as access_denied.
+	// ErrorCode is the OAuth error, as access_denied; access_denied where empty.
 	ErrorCode   string
 	Description string
 }
@@ -286,7 +288,13 @@ func (e *Endpoint) Initialize(
 			if !utils.IsNil(e.Subjects) && skipsConsent(resolved, input.RedirectUri) {
 				subject, err := e.Subjects.Subject(ctx, request, resolved, input)
 				if resolverRefusal, ok := errors.AsType[*RefusalError](err); ok && resolverRefusal != nil {
-					return refuse(resolverRefusal.ErrorCode, resolverRefusal.Description)
+					// A refusal is one, whatever it fails to say: without an error code the client
+					// would be sent back with neither a code nor an error (RFC 6749 section 4.1.2.1).
+					errorCode := resolverRefusal.ErrorCode
+					if errorCode == "" {
+						errorCode = errorAccessDenied
+					}
+					return refuse(errorCode, resolverRefusal.Description)
 				}
 				if err != nil {
 					return nil, &response_error.ResponseError{ServerError: altshiftErrors.New(fmt.Errorf("subject resolver subject: %w", err))}

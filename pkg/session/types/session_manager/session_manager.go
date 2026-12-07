@@ -85,17 +85,41 @@ type Manager struct {
 // returnUrlContextKey is where ContextWithReturnUrl keeps the address.
 type returnUrlContextKey struct{}
 
-// ContextWithReturnUrl is ctx carrying where the sign-in endpoint sends the user once CreateSession
-// has answered, for a sign-in by an address with no account to be answered knowing it; see
-// session_manager_config.SignIn.ReturnUrl.
+// ContextWithReturnUrl is ctx carrying where the user goes once signed in, for a sign-in by an
+// address with no account to be answered knowing it; see session_manager_config.SignIn.ReturnUrl.
+// The sign-in endpoints put it there before CreateSession, and the magic-link endpoint before it
+// asks whether a link may be sent.
 func ContextWithReturnUrl(ctx context.Context, returnUrl string) context.Context {
 	return context.WithValue(ctx, returnUrlContextKey{}, returnUrl)
 }
 
-// returnUrlFromContext is the address ContextWithReturnUrl put on ctx, or empty.
-func returnUrlFromContext(ctx context.Context) string {
+// ReturnUrlFromContext is the address ContextWithReturnUrl put on ctx, or empty.
+func ReturnUrlFromContext(ctx context.Context) string {
 	returnUrl, _ := ctx.Value(returnUrlContextKey{}).(string)
 	return returnUrl
+}
+
+// SignInOutcome is what became of a sign-in CreateSession was asked for, for the sign-in endpoint
+// to say in its log.
+type SignInOutcome struct {
+	// Accountless is a sign-in by an address with no account, answered by the hook for one (see
+	// session_manager_config.WithUnknownAddressSignIn): no session, authentication or account was
+	// made or found.
+	Accountless bool
+}
+
+// signInOutcomeContextKey is where ContextWithSignInOutcome keeps the outcome.
+type signInOutcomeContextKey struct{}
+
+// ContextWithSignInOutcome is ctx carrying an outcome for CreateSession to fill in, and the outcome.
+func ContextWithSignInOutcome(ctx context.Context) (context.Context, *SignInOutcome) {
+	outcome := &SignInOutcome{}
+	return context.WithValue(ctx, signInOutcomeContextKey{}, outcome), outcome
+}
+
+func signInOutcomeFromContext(ctx context.Context) *SignInOutcome {
+	outcome, _ := ctx.Value(signInOutcomeContextKey{}).(*SignInOutcome)
+	return outcome
 }
 
 // ClientMetadataFromContext derives the client information persisted with an authentication from
@@ -218,12 +242,15 @@ func (m *Manager) CreateSession(
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			if m.unknownAddressSignIn != nil {
+				if outcome := signInOutcomeFromContext(ctx); outcome != nil {
+					outcome.Accountless = true
+				}
 				return m.unknownAddressSignIn(ctx, &session_manager_config.SignIn{
 					Method:           authMethod,
 					EmailAddress:     emailAddress,
 					IdTokenHash:      slices.Clone(idTokenHash),
 					MethodReferences: methodReferences(authMethod, providerMethodReferences),
-					ReturnUrl:        returnUrlFromContext(ctx),
+					ReturnUrl:        ReturnUrlFromContext(ctx),
 				})
 			}
 			return nil, &response_error.ResponseError{

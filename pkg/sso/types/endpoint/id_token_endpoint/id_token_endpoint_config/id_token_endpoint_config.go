@@ -20,6 +20,15 @@ type Config struct {
 	// Log is what the endpoint's audit lines say about the person they concern, and what the
 	// service adds to them; see log_options. Empty by default: an id, and no address at all.
 	Log *log_options.Config
+
+	// ReturnUrlDomain, where set, has the endpoint take an optional "redirect" query parameter:
+	// where the browser goes once signed in, an https URL under this registered domain (or an http
+	// one on this machine, where the domain is localhost's). The endpoint does not send the browser
+	// there; the page does. It is handed to the session manager for a sign-in by an address with
+	// no account, which may answer differently by where the sign-in leads (see
+	// session_manager_config.SignIn.ReturnUrl). Empty by default: the endpoint takes no query
+	// parameters at all.
+	ReturnUrlDomain string
 }
 
 type Option func(*Config)
@@ -47,5 +56,13 @@ func WithRequireOrganization(requireOrganization bool) Option {
 func WithLog(options ...log_options.Option) Option {
 	return func(config *Config) {
 		config.Log = log_options.New(options...)
+	}
+}
+
+// WithReturnUrlDomain has the endpoint take an optional "redirect" query parameter, under the
+// registered domain; see Config.ReturnUrlDomain.
+func WithReturnUrlDomain(domain string) Option {
+	return func(config *Config) {
+		config.ReturnUrlDomain = domain
 	}
 }

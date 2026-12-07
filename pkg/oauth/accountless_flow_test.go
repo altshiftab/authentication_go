@@ -166,6 +166,13 @@ func TestOidc_Accountless(t *testing.T) {
 			resolverErr: &authorize_endpoint.RefusalError{ErrorCode: "access_denied", Description: "Not a member."},
 			want:        wantOauthError, wantError: "access_denied", wantAsked: 1,
 		},
+		// A refusal is one, whatever it fails to say.
+		{
+			name:        "the resolver's refusal without an error code",
+			headers:     map[string]string{handOffHeader: memberId},
+			resolverErr: &authorize_endpoint.RefusalError{Description: "Not a member."},
+			want:        wantOauthError, wantError: "access_denied", wantAsked: 1,
+		},
 		{
 			name:        "the resolver's fault",
 			headers:     map[string]string{handOffHeader: memberId},

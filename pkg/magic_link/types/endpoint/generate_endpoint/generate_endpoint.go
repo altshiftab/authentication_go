@@ -5,12 +5,14 @@ import (
 	"encoding/json/v2"
 	stdErrors "errors"
 	"fmt"
-	"github.com/altshiftab/authentication_go/pkg/log_options"
 	"net/http"
 	"net/mail"
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/altshiftab/authentication_go/pkg/log_options"
+	"github.com/altshiftab/authentication_go/pkg/session/types/session_manager"
 
 	"github.com/altshiftab/authentication_go/pkg/log_masking"
 	"github.com/altshiftab/authentication_go/pkg/magic_link/types/endpoint/generate_endpoint/generate_endpoint_config"
@@ -243,7 +245,14 @@ func (e *Endpoint) Initialize(
 			}
 		}
 
-		accountExists, err := e.AccountChecker(ctx, toAddress.Address)
+		// Where the link sends them, for an address with no account to be judged knowing it; see
+		// session_manager.ReturnUrlFromContext. A link that names none goes where the validate
+		// endpoint sends one by default, which this endpoint does not know.
+		checkCtx := ctx
+		if body.RedirectUrl != nil {
+			checkCtx = session_manager.ContextWithReturnUrl(ctx, body.RedirectUrl.String())
+		}
+		accountExists, err := e.AccountChecker(checkCtx, toAddress.Address)
 		if err != nil {
 			return nil, &response_error.ResponseError{
 				ServerError: altshiftErrors.New(fmt.Errorf("account checker: %w", err)),

@@ -8,10 +8,12 @@ import (
 	"net/mail"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 
 	magicLinkTesting "github.com/altshiftab/authentication_go/pkg/magic_link/testing"
 	"github.com/altshiftab/authentication_go/pkg/magic_link/types/endpoint/generate_endpoint/generate_endpoint_config"
+	"github.com/altshiftab/authentication_go/pkg/session/types/session_manager"
 	muxPkg "github.com/altshiftab/utils_go/pkg/http/mux"
 	muxTesting "github.com/altshiftab/utils_go/pkg/http/mux/testing"
 	"github.com/altshiftab/utils_go/pkg/http/types/problem_detail"
@@ -345,3 +347,69 @@ func TestEndpoint_Initialize(t *testing.T) {
 }
 
 func ptrBool(b bool) *bool { return &b }
+
+// The account checker is told where the link sends them, where the request names it, so that an
+// address with no account can be judged knowing which request the sign-in began at.
+func TestEndpoint_AccountCheckerReturnUrl(t *testing.T) {
+	t.Parallel()
+
+	signer := magicLinkTesting.NewSigner()
+	fromAddress := magicLinkTesting.MustFromAddress()
+	linkBaseUrl := magicLinkTesting.MustParseUrl(magicLinkTesting.LinkBaseUrl)
+
+	testCases := []struct {
+		name     string
+		body     string
+		wantUrl  string
+		wantSent bool
+	}{
+		{name: "none named", body: `{"email_address":"` + magicLinkTesting.ValidEmail + `"}`},
+		{
+			name:    "one named",
+			body:    `{"email_address":"` + magicLinkTesting.ValidEmail + `","redirect":"https://app.` + magicLinkTesting.Domain + `/oauth/authorize?client_id=a"}`,
+			wantUrl: "https://app." + magicLinkTesting.Domain + "/oauth/authorize?client_id=a",
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			var mutex sync.Mutex
+			var told []string
+			testEndpoint := New(
+				generate_endpoint_config.WithAccountChecker(func(ctx context.Context, _ string) (bool, error) {
+					mutex.Lock()
+					defer mutex.Unlock()
+					told = append(told, session_manager.ReturnUrlFromContext(ctx))
+					return true, nil
+				}),
+			)
+			if err := testEndpoint.Initialize(&magicLinkTesting.FakeMailSender{}, signer, fromAddress, linkBaseUrl, magicLinkTesting.Domain); err != nil {
+				t.Fatalf("%s: initialize: %v", testCase.name, err)
+			}
+			mux := &muxPkg.Mux{}
+			mux.Add(testEndpoint.Endpoint.Endpoint)
+			httpServer := httptest.NewServer(mux)
+			defer httpServer.Close()
+
+			muxTesting.TestArgs(
+				t,
+				&muxTesting.Args{
+					Path:               testEndpoint.Path,
+					Method:             testEndpoint.Method,
+					Headers:            [][2]string{{"Content-Type", "application/json"}},
+					Body:               []byte(testCase.body),
+					ExpectedStatusCode: http.StatusNoContent,
+				},
+				httpServer.URL,
+			)
+
+			mutex.Lock()
+			defer mutex.Unlock()
+			if len(told) != 1 || told[0] != testCase.wantUrl {
+				t.Errorf("%s: told %q, want %q", testCase.name, told, testCase.wantUrl)
+			}
+		})
+	}
+}

@@ -59,3 +59,26 @@ func TestOptions(t *testing.T) {
 		t.Errorf("expected the option to be invoked")
 	}
 }
+
+func TestWithReturnUrlDomain(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name    string
+		options []Option
+		want    string
+	}{
+		{name: "default: no return url", want: ""},
+		{name: "a domain", options: []Option{WithReturnUrlDomain("example.com")}, want: "example.com"},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := New(testCase.options...).ReturnUrlDomain; got != testCase.want {
+				t.Errorf("%s: ReturnUrlDomain = %q, want %q", testCase.name, got, testCase.want)
+			}
+		})
+	}
+}

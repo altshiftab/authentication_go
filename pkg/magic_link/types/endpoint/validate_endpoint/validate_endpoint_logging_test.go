@@ -14,6 +14,7 @@ import (
 	"github.com/altshiftab/authentication_go/pkg/log_masking"
 	logMaskingTesting "github.com/altshiftab/authentication_go/pkg/log_masking/testing"
 	magicLinkTesting "github.com/altshiftab/authentication_go/pkg/magic_link/testing"
+	ssoTesting "github.com/altshiftab/authentication_go/pkg/sso/testing"
 	muxPkg "github.com/altshiftab/utils_go/pkg/http/mux"
 	muxTesting "github.com/altshiftab/utils_go/pkg/http/mux/testing"
 	"github.com/altshiftab/utils_go/pkg/http/types/http_context_extractor"
@@ -244,4 +245,51 @@ func countLogEntries(t *testing.T, buffer *bytes.Buffer, message string) int {
 	}
 
 	return count
+}
+
+// A sign-in the hook for an address with no account answered made no session and found no account,
+// and is logged as that rather than as an account's sign-in.
+//
+//nolint:paralleltest // Swaps the global slog default; running it in parallel would race.
+func TestSignInLogging_Accountless(t *testing.T) {
+	const accountlessMessage = "A magic link authenticated a user with no account, whom the service vouches for without a session."
+
+	var logBuffer bytes.Buffer
+	previousLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logBuffer, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	defer slog.SetDefault(previousLogger)
+
+	recorder, err := ssoTesting.NewUnknownAddressRecorder(sessionManager)
+	if err != nil {
+		t.Fatalf("new unknown address recorder: %v", err)
+	}
+	testEndpoint := New()
+	if err := testEndpoint.Initialize(signer, recorder.Manager, redirectUrl); err != nil {
+		t.Fatalf("initialize: %v", err)
+	}
+	httpServer := httptest.NewServer(muxPkg.New(testEndpoint.Endpoint.Endpoint))
+	defer httpServer.Close()
+
+	token := mintToken(t, defaultPayload(magicLinkTesting.ValidEmail, "accountless-logging-nonce"))
+	muxTesting.TestArgs(
+		t,
+		&muxTesting.Args{
+			Path:               testEndpoint.Path + "?token=" + token,
+			Method:             testEndpoint.Method,
+			ExpectedStatusCode: http.StatusSeeOther,
+		},
+		httpServer.URL,
+	)
+
+	if count := countLogEntries(t, &logBuffer, signInMessage); count != 0 {
+		t.Errorf("got %d %q log entries, want none", count, signInMessage)
+	}
+	entry := findLogEntry(t, &logBuffer, accountlessMessage)
+	event, _ := entry["event"].(map[string]any)
+	if action, _ := event["action"].(string); action != "magic_link_accountless_sign_in" {
+		t.Errorf("event.action = %v, want magic_link_accountless_sign_in", event["action"])
+	}
+	if outcome, _ := event["outcome"].(string); outcome != "success" {
+		t.Errorf("event.outcome = %v, want success", event["outcome"])
+	}
 }

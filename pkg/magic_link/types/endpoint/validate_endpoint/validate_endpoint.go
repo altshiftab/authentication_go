@@ -251,8 +251,9 @@ func (e *Endpoint) Initialize(
 			location = verifiedToken.RedirectUrl
 		}
 
+		sessionCtx, outcome := session_manager.ContextWithSignInOutcome(session_manager.ContextWithReturnUrl(ctx, location))
 		response, responseError := sessionManager.CreateSession(
-			session_manager.ContextWithReturnUrl(ctx, location),
+			sessionCtx,
 			authentication_method.MagicLink,
 			emailAddress,
 			nonceHash[:],
@@ -266,21 +267,27 @@ func (e *Endpoint) Initialize(
 			}
 		}
 
-		// Only once the session exists: a refused link -- reused, or naming no account -- is logged as the
-		// client error it is, and must not also be recorded as a sign-in.
+		// Only once the sign-in has been answered: a refused link -- reused, or naming no account -- is
+		// logged as the client error it is, and must not also be recorded as a sign-in.
 		// A message of its own rather than the identity provider's: no provider authenticated
 		// anyone here, and the two say different things about what was proved. A magic link proves
 		// possession of a mailbox, with no second factor, no organization and no authentication
 		// context to state -- so the line carries the address the link was issued to, named as the
-		// service says, and claims nothing further. The user carries no id: the account exists, but
-		// the provider subject that names one on an SSO sign-in has no counterpart here.
+		// service says, and claims nothing further. The user carries no id: the provider subject that
+		// names one on an SSO sign-in has no counterpart here. A sign-in answered by the hook for an
+		// address with no account made no session and found no account, and is told apart by its
+		// action and message.
+		action, message := "magic_link_sign_in", "A magic link authenticated a user."
+		if outcome.Accountless {
+			action, message = "magic_link_accountless_sign_in", "A magic link authenticated a user with no account, whom the service vouches for without a session."
+		}
 		logAttributes := []any{
-			e.Log.Event([]string{log_options.CategoryAuthentication}, []string{log_options.TypeStart}, "magic_link_sign_in", log_options.OutcomeSuccess, ""),
+			e.Log.Event([]string{log_options.CategoryAuthentication}, []string{log_options.TypeStart}, action, log_options.OutcomeSuccess, ""),
 		}
 		if userAttributes := e.Log.UserAttrs("", emailAddress); len(userAttributes) != 0 {
 			logAttributes = append(logAttributes, slog.Group("user", userAttributes...))
 		}
-		slog.InfoContext(ctx, "A magic link authenticated a user.", e.Log.Attrs(logAttributes...)...)
+		slog.InfoContext(ctx, message, e.Log.Attrs(logAttributes...)...)
 
 		response.StatusCode = http.StatusSeeOther
 		response.Headers = append(
