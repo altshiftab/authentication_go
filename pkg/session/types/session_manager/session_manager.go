@@ -65,6 +65,9 @@ type Manager struct {
 	DbscRegisterPath       string
 	DbscAlgs               []string
 	SessionCookieOptions   []session_cookie_config.Option
+	// ClearOwnCookie has the responses that end this browser's session expire CookieName alone,
+	// rather than clear every cookie of the site; see session_manager_config.WithClearOwnCookie.
+	ClearOwnCookie bool
 	// Tenant is the tenant every session is minted for, where the service fixes one; nil takes each
 	// account's customer.
 	Tenant *tenant.Tenant
@@ -469,7 +472,7 @@ func (m *Manager) RefreshSession(
 		}
 		if time.Since(expiresAt.Time) > idleDuration {
 			return nil, &response_error.ResponseError{
-				Headers: []*response.HeaderEntry{{Name: clearSiteDataHeaderName, Value: clearSiteDataCookies}},
+				Headers: m.ClearingHeaders(),
 				ProblemDetail: problem_detail.New(
 					http.StatusUnauthorized,
 					problem_detail_config.WithDetail("The session has been idle for too long."),
@@ -482,7 +485,7 @@ func (m *Manager) RefreshSession(
 	if err != nil {
 		if errors.Is(err, sessionErrors.ErrEndedAuthentication) {
 			return nil, &response_error.ResponseError{
-				Headers: []*response.HeaderEntry{{Name: clearSiteDataHeaderName, Value: clearSiteDataCookies}},
+				Headers: m.ClearingHeaders(),
 				ProblemDetail: problem_detail.New(
 					http.StatusUnauthorized,
 					problem_detail_config.WithDetail("The session's authentication has ended."),
@@ -663,7 +666,7 @@ func (m *Manager) MintToken(
 
 	if authentication.Ended {
 		return nil, "", &response_error.ResponseError{
-			Headers: []*response.HeaderEntry{{Name: clearSiteDataHeaderName, Value: clearSiteDataCookies}},
+			Headers: m.ClearingHeaders(),
 			ProblemDetail: problem_detail.New(
 				http.StatusUnauthorized,
 				problem_detail_config.WithDetail("The session's authentication has ended."),
@@ -812,7 +815,7 @@ func (m *Manager) MintSession(
 	if idleSince := m.PastIdleBound(authentication); idleSince != nil {
 		return nil, &response_error.ResponseError{
 			ClientError: altshiftErrors.NewWithTrace(sessionErrors.ErrIdleSession, *idleSince),
-			Headers:     []*response.HeaderEntry{{Name: clearSiteDataHeaderName, Value: clearSiteDataCookies}},
+			Headers:     m.ClearingHeaders(),
 			ProblemDetail: problem_detail.New(
 				http.StatusUnauthorized,
 				problem_detail_config.WithDetail("The session has been idle for too long."),
@@ -900,6 +903,21 @@ func methodReferences(authMethod string, providerMethodReferences []string) []st
 	return references
 }
 
+// ClearingHeaders are what a response that ends this browser's session carries: Clear-Site-Data for
+// every cookie of the site, or, with ClearOwnCookie, the manager's cookie alone, expired. A cookie
+// that cannot be named -- a Manager made without New, with no cookie name or domain -- falls back to
+// clearing the site, as before ClearOwnCookie.
+func (m *Manager) ClearingHeaders() []*response.HeaderEntry {
+	if m.ClearOwnCookie {
+		cookie, err := session_cookie.Expired(m.CookieName, m.CookieDomain, m.SessionCookieOptions...)
+		if err == nil && cookie != nil {
+			return []*response.HeaderEntry{{Name: setCookieHeaderName, Value: cookie.String()}}
+		}
+	}
+
+	return []*response.HeaderEntry{{Name: clearSiteDataHeaderName, Value: clearSiteDataCookies}}
+}
+
 func New(
 	signer altshiftCryptoInterfaces.NamedSigner,
 	db *sql.DB,
@@ -924,6 +942,11 @@ func New(
 	}
 
 	config := session_manager_config.New(options...)
+
+	// The cookie it would expire must be one it can name.
+	if config.ClearOwnCookie && config.CookieName == "" {
+		return nil, altshiftErrors.NewWithTrace(empty_error.New("cookie name"))
+	}
 
 	var fixedTenant *tenant.Tenant
 	if config.RecordAuthenticationDetails && config.InsertAuthenticationWithDetails == nil {
@@ -951,6 +974,7 @@ func New(
 		DbscRegisterPath:                config.DbscRegisterPath,
 		DbscAlgs:                        config.DbscAlgs,
 		SessionCookieOptions:            config.SessionCookieOptions,
+		ClearOwnCookie:                  config.ClearOwnCookie,
 		Tenant:                          fixedTenant,
 		RecordAuthenticationDetails:     config.RecordAuthenticationDetails,
 		selectEmailAddressAccount:       config.SelectEmailAddressAccount,

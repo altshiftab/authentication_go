@@ -38,7 +38,9 @@ var (
 )
 
 type Config struct {
-	CookieName                string
+	CookieName string
+	// ClearOwnCookie has a session that ends drop the manager's cookie alone; see WithClearOwnCookie.
+	ClearOwnCookie            bool
 	InitialSessionDuration    time.Duration
 	AuthenticationDuration    time.Duration
 	IdleDuration              time.Duration
@@ -149,6 +151,20 @@ func WithInsertAuthentication(insertAuthentication func(ctx context.Context, acc
 func WithInsertDbscChallenge(insertDbscChallenge func(ctx context.Context, challenge string, authenticationId string, expirationDuration time.Duration, db *sql.DB) error) Option {
 	return func(config *Config) {
 		config.InsertDbscChallenge = insertDbscChallenge
+	}
+}
+
+// WithClearOwnCookie has the responses that end this browser's session -- an authentication that has
+// ended, a session idle past the bound -- expire the manager's own cookie, rather than send
+// Clear-Site-Data: "cookies", which drops every cookie of the site: of the registrable domain, so
+// the sessions of every other service under it as well. A service whose domain other services share
+// with sessions of their own, as tenant logins under one operator's domain do, wants it; one that is
+// the only service under its domain loses nothing without it. The responses that carry the headers
+// are the manager's; the end endpoint takes the same headers through its ClearingHeaders, from
+// Manager.ClearingHeaders.
+func WithClearOwnCookie(clearOwnCookie bool) Option {
+	return func(config *Config) {
+		config.ClearOwnCookie = clearOwnCookie
 	}
 }
 

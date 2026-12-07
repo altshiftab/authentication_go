@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"testing"
 
 	loginTesting "github.com/altshiftab/authentication_go/pkg/session/testing"
@@ -22,6 +23,7 @@ import (
 	"github.com/altshiftab/utils_go/pkg/http/mux/types/request_parser/adapter"
 	"github.com/altshiftab/utils_go/pkg/http/mux/types/request_parser/cors_configurator"
 	"github.com/altshiftab/utils_go/pkg/http/mux/types/request_parser/query_extractor"
+	muxResponse "github.com/altshiftab/utils_go/pkg/http/mux/types/response"
 	"github.com/altshiftab/utils_go/pkg/http/types/problem_detail"
 	altshiftTestingCmp "github.com/altshiftab/utils_go/pkg/testing/cmp"
 )
@@ -227,6 +229,75 @@ func TestNew(t *testing.T) {
 			got := New(tt.args.options...)
 			if diff := altshiftTestingCmp.Diff(tt.want, got, opts...); diff != "" {
 				t.Errorf("endpoint mismatch (-expected +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// TestEndpoint_ClearingHeaders covers the headers the end endpoint drops the session with: those it
+// is given, a session manager's own-cookie expiry, in place of clearing every cookie of the site.
+func TestEndpoint_ClearingHeaders(t *testing.T) {
+	t.Parallel()
+
+	const expiredCookie = "tenant_session=; Path=/; Domain=acme.example.com; Max-Age=0; HttpOnly; Secure; SameSite=Lax"
+
+	testCases := []struct {
+		name            string
+		clearingHeaders []*muxResponse.HeaderEntry
+		wantHeader      [2]string
+		wantInitErr     bool
+	}{
+		{name: "by default", wantHeader: [2]string{"Clear-Site-Data", `"cookies"`}},
+		{
+			name:            "its own cookie",
+			clearingHeaders: []*muxResponse.HeaderEntry{{Name: "Set-Cookie", Value: expiredCookie}},
+			wantHeader:      [2]string{"Set-Cookie", expiredCookie},
+		},
+		{name: "a nil header", clearingHeaders: []*muxResponse.HeaderEntry{nil}, wantInitErr: true},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			testEndpoint := New()
+			testEndpoint.ClearingHeaders = testCase.clearingHeaders
+			err := testEndpoint.Initialize(defaultAuthorizationRequestParser, &cors_configurator.Configurator{}, db)
+			if testCase.wantInitErr {
+				if err == nil {
+					t.Fatalf("%s: initialized", testCase.name)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("%s: initialize: %v", testCase.name, err)
+			}
+			testEndpoint.updateAuthenticationWithEnded = func(context.Context, string, *sql.DB) error { return nil }
+
+			mux := &muxPkg.Mux{}
+			mux.Add(testEndpoint.Endpoint.Endpoint)
+			httpServer := httptest.NewServer(mux)
+			defer httpServer.Close()
+
+			request, err := http.NewRequestWithContext(t.Context(), testEndpoint.Method, httpServer.URL+testEndpoint.Path, nil)
+			if err != nil {
+				t.Fatalf("%s: new request: %v", testCase.name, err)
+			}
+			request.Header.Set("Cookie", defaultSessionCookieString)
+			httpResponse, err := http.DefaultClient.Do(request)
+			if err != nil {
+				t.Fatalf("%s: do: %v", testCase.name, err)
+			}
+			defer httpResponse.Body.Close()
+
+			if httpResponse.StatusCode != http.StatusNoContent {
+				t.Fatalf("%s: status %d", testCase.name, httpResponse.StatusCode)
+			}
+			if got := httpResponse.Header.Values(testCase.wantHeader[0]); !slices.Contains(got, testCase.wantHeader[1]) {
+				t.Errorf("%s: %s %q, want %q", testCase.name, testCase.wantHeader[0], got, testCase.wantHeader[1])
+			}
+			if testCase.clearingHeaders != nil && httpResponse.Header.Get("Clear-Site-Data") != "" {
+				t.Errorf("%s: the site's cookies are cleared as well", testCase.name)
 			}
 		})
 	}

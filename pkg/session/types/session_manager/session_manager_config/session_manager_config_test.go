@@ -169,6 +169,17 @@ func TestOptions(t *testing.T) {
 		}
 	})
 
+	t.Run("with clear own cookie", func(t *testing.T) {
+		t.Parallel()
+
+		if config := New(WithClearOwnCookie(true)); !config.ClearOwnCookie {
+			t.Errorf("clear own cookie: got false")
+		}
+		if config := New(); config.ClearOwnCookie {
+			t.Errorf("clear own cookie by default: got true")
+		}
+	})
+
 	t.Run("with session cookie options", func(t *testing.T) {
 		t.Parallel()
 

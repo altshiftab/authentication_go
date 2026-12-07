@@ -45,6 +45,28 @@ func New(tokenString string, expiresAt time.Time, name string, domain string, op
 	return makeSessionCookie(tokenString, expiresAt, name, domain, config.SameSite), nil
 }
 
+// Expired is the session cookie of the name and domain as a browser is told to drop it: no value, a
+// Max-Age of 0 and an expiry in the past, with the attributes New gives it, so that it names the same
+// cookie. It drops that cookie alone, where Clear-Site-Data: "cookies" drops every cookie of the site,
+// the registrable domain's, those of every other service under it included.
+func Expired(name string, domain string, options ...session_cookie_config.Option) (*http.Cookie, error) {
+	if name == "" {
+		return nil, altshiftErrors.NewWithTrace(empty_error.New("cookie name"))
+	}
+
+	if domain == "" {
+		return nil, altshiftErrors.NewWithTrace(empty_error.New("cookie domain"))
+	}
+
+	config := session_cookie_config.New(options...)
+
+	//nolint:gosec // G124: makeSessionCookie fixes Secure and HttpOnly; SameSite is the caller's, as in New.
+	cookie := makeSessionCookie("", time.Unix(0, 0), name, domain, config.SameSite)
+	cookie.MaxAge = -1
+
+	return cookie, nil
+}
+
 func Attributes(domain string, options ...session_cookie_config.Option) string {
 	config := session_cookie_config.New(options...)
 

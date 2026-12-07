@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"net/http"
+	"slices"
 
 	"github.com/altshiftab/authentication_go/pkg/session/types/authorizer_request_parser"
 	"github.com/altshiftab/authentication_go/pkg/session/types/endpoint/end_endpoint/end_endpoint_config"
@@ -28,6 +29,11 @@ import (
 
 type Endpoint struct {
 	*initialization_endpoint.Endpoint
+	// ClearingHeaders are what the response carries to drop the session from the browser: a
+	// session manager's Manager.ClearingHeaders, for one made with
+	// session_manager_config.WithClearOwnCookie. Unset, the response carries Clear-Site-Data:
+	// "cookies", which drops every cookie of the site. Set it before Initialize.
+	ClearingHeaders               []*muxResponse.HeaderEntry
 	updateAuthenticationWithEnded func(ctx context.Context, id string, database *sql.DB) error
 }
 
@@ -42,6 +48,14 @@ func (e *Endpoint) Initialize(authorizerRequestParser *authorizer_request_parser
 
 	if db == nil {
 		return altshiftErrors.NewWithTrace(nil_error.New("sql db"))
+	}
+
+	clearingHeaders := slices.Clone(e.ClearingHeaders)
+	if len(clearingHeaders) == 0 {
+		clearingHeaders = []*muxResponse.HeaderEntry{{Name: "Clear-Site-Data", Value: `"cookies"`}}
+	}
+	if slices.Contains(clearingHeaders, nil) {
+		return altshiftErrors.NewWithTrace(nil_error.New("clearing header"))
 	}
 
 	e.AuthenticationParser = adapter.New(authorizerRequestParser)
@@ -74,9 +88,7 @@ func (e *Endpoint) Initialize(authorizerRequestParser *authorizer_request_parser
 			}
 		}
 
-		return &muxResponse.Response{
-			Headers: []*muxResponse.HeaderEntry{{Name: "Clear-Site-Data", Value: `"cookies"`}},
-		}, nil
+		return &muxResponse.Response{Headers: slices.Clone(clearingHeaders)}, nil
 	}
 
 	e.Initialized = true

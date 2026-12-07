@@ -164,6 +164,26 @@ func TestNew(t *testing.T) {
 	}{
 		{name: "success", signer: signer, db: db, issuer: testIssuer, cookieDomain: testCookieDomain},
 		{
+			name:         "clearing its own cookie",
+			signer:       signer,
+			db:           db,
+			issuer:       testIssuer,
+			cookieDomain: testCookieDomain,
+			options:      []session_manager_config.Option{session_manager_config.WithClearOwnCookie(true)},
+		},
+		{
+			name:         "clearing its own cookie, of no name",
+			signer:       signer,
+			db:           db,
+			issuer:       testIssuer,
+			cookieDomain: testCookieDomain,
+			options: []session_manager_config.Option{
+				session_manager_config.WithClearOwnCookie(true),
+				session_manager_config.WithCookieName(""),
+			},
+			wantErr: true,
+		},
+		{
 			name:         "a fixed tenant",
 			signer:       signer,
 			db:           db,
@@ -2073,6 +2093,93 @@ func TestManager_RecordAuthenticationDetails(t *testing.T) {
 			}
 			if got := recorded[0]; got.EmailAddress != testCase.wantDetails.EmailAddress || !slices.Equal(got.MethodReferences, testCase.wantDetails.MethodReferences) {
 				t.Errorf("%s: recorded %+v, want %+v", testCase.name, got, testCase.wantDetails)
+			}
+		})
+	}
+}
+
+// TestManager_ClearingHeaders covers what a response ending the browser's session carries: every
+// cookie of the site cleared by default, and with ClearOwnCookie the manager's cookie alone expired,
+// on the paths the manager refuses a session on as well as asked for directly.
+func TestManager_ClearingHeaders(t *testing.T) {
+	t.Parallel()
+
+	signer := newTestSigner(t)
+
+	clearsSite := func(headers []*response.HeaderEntry) bool {
+		return slices.ContainsFunc(headers, func(header *response.HeaderEntry) bool {
+			return header != nil && header.Name == clearSiteDataHeaderName && header.Value == clearSiteDataCookies
+		})
+	}
+	// expiresOwn reports whether the headers expire the cookie of the name on testCookieDomain.
+	expiresOwn := func(headers []*response.HeaderEntry, name string) bool {
+		return slices.ContainsFunc(headers, func(header *response.HeaderEntry) bool {
+			if header == nil || header.Name != setCookieHeaderName {
+				return false
+			}
+			cookie, err := http.ParseSetCookie(header.Value)
+			return err == nil && cookie != nil && cookie.Name == name && cookie.Domain == testCookieDomain &&
+				cookie.Value == "" && cookie.MaxAge < 0
+		})
+	}
+
+	testCases := []struct {
+		name string
+		// options make the manager; unnamed, with New's defaults.
+		options []session_manager_config.Option
+		// unnamed clears the manager's cookie name after New, as a Manager made by hand may have it.
+		unnamed       bool
+		wantOwnCookie string
+	}{
+		{name: "by default"},
+		{name: "its own cookie", options: []session_manager_config.Option{session_manager_config.WithClearOwnCookie(true)}, wantOwnCookie: "session"},
+		{
+			name: "its own cookie, of another name",
+			options: []session_manager_config.Option{
+				session_manager_config.WithClearOwnCookie(true),
+				session_manager_config.WithCookieName("tenant_session"),
+			},
+			wantOwnCookie: "tenant_session",
+		},
+		{name: "its own cookie, of no name", options: []session_manager_config.Option{session_manager_config.WithClearOwnCookie(true)}, unnamed: true},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			now := time.Now()
+			authentication := newAuthentication()
+			authentication.CreatedAt = new(now.Add(-20 * 24 * time.Hour))
+			authentication.ExpiresAt = new(now.Add(10 * 24 * time.Hour))
+			authentication.SessionExpiresAt = new(now.Add(-8 * 24 * time.Hour))
+
+			m := newManager(t, signer, &stubs{account: newAccount(), authentication: authentication}, testCase.options...)
+			defer m.Db.Close()
+			m.IdleDuration = 7 * 24 * time.Hour
+			if testCase.unnamed {
+				m.CookieName = ""
+			}
+
+			// An idle session is one of the paths the manager drops the session on.
+			_, respErr := m.MintSession(authentication, authentication_method.Dbsc, 15*time.Minute)
+			if respErr == nil {
+				t.Fatalf("%s: an idle session was minted a token", testCase.name)
+			}
+
+			for label, headers := range map[string][]*response.HeaderEntry{
+				"asked for":         m.ClearingHeaders(),
+				"refusing the idle": respErr.Headers,
+			} {
+				if wantOwn := testCase.wantOwnCookie; wantOwn != "" {
+					if !expiresOwn(headers, wantOwn) || clearsSite(headers) {
+						t.Errorf("%s, %s: headers %+v, want %s alone expired", testCase.name, label, headers, wantOwn)
+					}
+					continue
+				}
+				if !clearsSite(headers) || len(headers) != 1 {
+					t.Errorf("%s, %s: headers %+v, want the site's cookies cleared", testCase.name, label, headers)
+				}
 			}
 		})
 	}
