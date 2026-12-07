@@ -402,3 +402,27 @@ func TestOidcClaims(t *testing.T) {
 		})
 	}
 }
+
+func TestAuthenticationContext_StatedMethodReferences(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name                  string
+		authenticationContext *AuthenticationContext
+		want                  []string
+	}{
+		{name: "nothing said", authenticationContext: nil},
+		{name: "no methods", authenticationContext: &AuthenticationContext{ContextClass: "1"}},
+		{name: "methods", authenticationContext: &AuthenticationContext{MethodReferences: []string{"pwd", "mfa"}}, want: []string{"pwd", "mfa"}},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := testCase.authenticationContext.StatedMethodReferences(); !slices.Equal(got, testCase.want) {
+				t.Errorf("%s: got %q, want %q", testCase.name, got, testCase.want)
+			}
+		})
+	}
+}

@@ -41,8 +41,12 @@ func TestNew(t *testing.T) {
 	if !slices.Equal(config.DbscAlgs, DefaultDbscAlgs) {
 		t.Errorf("dbsc algs: got %v", config.DbscAlgs)
 	}
-	if config.SelectEmailAddressAccount == nil || config.InsertAuthentication == nil || config.InsertDbscChallenge == nil {
+	if config.SelectEmailAddressAccount == nil || config.InsertAuthentication == nil || config.InsertDbscChallenge == nil ||
+		config.InsertAuthenticationWithDetails == nil {
 		t.Errorf("expected non-nil database functions")
+	}
+	if config.RecordAuthenticationDetails {
+		t.Errorf("record authentication details: got true, want off by default")
 	}
 	if config.SessionCookieOptions != nil {
 		t.Errorf("session cookie options: got %v", config.SessionCookieOptions)
@@ -179,6 +183,27 @@ func TestOptions(t *testing.T) {
 		c := New(WithTenant("acme", "Acme AB"))
 		if c.TenantId != "acme" || c.TenantName != "Acme AB" {
 			t.Errorf("tenant: got %q and %q", c.TenantId, c.TenantName)
+		}
+	})
+
+	t.Run("with record authentication details", func(t *testing.T) {
+		t.Parallel()
+		if c := New(WithRecordAuthenticationDetails(true)); !c.RecordAuthenticationDetails {
+			t.Errorf("record authentication details: got false")
+		}
+	})
+
+	t.Run("with insert authentication with details", func(t *testing.T) {
+		t.Parallel()
+		invoked := false
+		c := New(WithInsertAuthenticationWithDetails(
+			func(_ context.Context, _ string, _ []byte, _ time.Duration, _ *authenticationPkg.ClientMetadata, _ *authenticationPkg.Details, _ *sql.DB) (*authenticationPkg.Authentication, error) {
+				invoked = true
+				return nil, nil
+			},
+		))
+		if _, err := c.InsertAuthenticationWithDetails(t.Context(), "", nil, 0, nil, nil, nil); err != nil || !invoked {
+			t.Errorf("insert authentication with details: %v, invoked %v", err, invoked)
 		}
 	})
 }

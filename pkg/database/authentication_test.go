@@ -7,7 +7,10 @@ import (
 	"testing"
 	"time"
 
+	authenticationPkg "github.com/altshiftab/authentication_go/pkg/database/types/authentication"
 	altshiftSqlTesting "github.com/altshiftab/utils_go/pkg/database/sql/testing"
+	"github.com/altshiftab/utils_go/pkg/errors/types/empty_error"
+	"github.com/altshiftab/utils_go/pkg/errors/types/nil_error"
 )
 
 // testCtx is the test's context, or one already canceled.
@@ -51,6 +54,48 @@ func TestInsertAuthentication(t *testing.T) {
 			}
 			if tt.wantErrKind == "ctx" && !errors.Is(err, context.Canceled) {
 				t.Errorf("expected context.Canceled in chain, got %v", err)
+			}
+		})
+	}
+}
+
+// The details are refused before anything is asked of the database: an authentication recorded
+// without an address or a method would be one an ID token could not be made from.
+func TestInsertAuthenticationWithDetails_Refusals(t *testing.T) {
+	t.Parallel()
+
+	db := altshiftSqlTesting.NewDb()
+	t.Cleanup(func() { _ = db.Close() })
+
+	testCases := []struct {
+		name      string
+		details   *authenticationPkg.Details
+		wantEmpty string
+		wantNil   string
+	}{
+		{name: "no details", wantNil: "authentication details"},
+		{name: "no address", details: &authenticationPkg.Details{MethodReferences: []string{"ext"}}, wantEmpty: "authentication details email address"},
+		{name: "no method", details: &authenticationPkg.Details{EmailAddress: "a@example.test"}, wantEmpty: "authentication details method reference"},
+		{
+			name:      "an empty method",
+			details:   &authenticationPkg.Details{EmailAddress: "a@example.test", MethodReferences: []string{"ext", ""}},
+			wantEmpty: "authentication details method reference",
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			_, err := InsertAuthenticationWithDetails(t.Context(), "id", []byte("hash"), time.Hour, nil, testCase.details, db)
+			if testCase.wantNil != "" {
+				if nilError, ok := errors.AsType[*nil_error.Error](err); !ok || nilError.Field != testCase.wantNil {
+					t.Errorf("%s: got %v, want nil %s", testCase.name, err, testCase.wantNil)
+				}
+				return
+			}
+			if emptyError, ok := errors.AsType[*empty_error.Error](err); !ok || emptyError.Field != testCase.wantEmpty {
+				t.Errorf("%s: got %v, want empty %s", testCase.name, err, testCase.wantEmpty)
 			}
 		})
 	}

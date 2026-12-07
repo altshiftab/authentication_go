@@ -719,7 +719,13 @@ func (e *Endpoint[T]) Initialize(
 
 		idTokenHash := sha256.Sum256([]byte(idToken))
 
-		response, responseError := sessionManager.CreateSession(ctx, authentication_method.Sso, strings.ToLower(emailAddress), idTokenHash[:])
+		response, responseError := sessionManager.CreateSession(
+			ctx,
+			authentication_method.Sso,
+			strings.ToLower(emailAddress),
+			idTokenHash[:],
+			authenticationContext.StatedMethodReferences()...,
+		)
 		if responseError != nil {
 			return nil, responseError
 		}

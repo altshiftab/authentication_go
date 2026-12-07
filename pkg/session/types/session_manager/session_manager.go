@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 	"uuid"
@@ -66,10 +67,15 @@ type Manager struct {
 	SessionCookieOptions   []session_cookie_config.Option
 	// Tenant is the tenant every session is minted for, where the service fixes one; nil takes each
 	// account's customer.
-	Tenant                    *tenant.Tenant
-	selectEmailAddressAccount func(ctx context.Context, emailAddress string, database *sql.DB) (*accountPkg.Account, error)
-	insertAuthentication      func(ctx context.Context, accountId string, idTokenHash []byte, expirationDuration time.Duration, metadata *authenticationPkg.ClientMetadata, database *sql.DB) (*authenticationPkg.Authentication, error)
-	insertDbscChallenge       func(ctx context.Context, challenge string, authenticationId string, expirationDuration time.Duration, db *sql.DB) error
+	Tenant *tenant.Tenant
+	// RecordAuthenticationDetails records the details of each sign-in with its authentication; see
+	// session_manager_config.WithRecordAuthenticationDetails.
+	RecordAuthenticationDetails bool
+
+	selectEmailAddressAccount       func(ctx context.Context, emailAddress string, database *sql.DB) (*accountPkg.Account, error)
+	insertAuthentication            func(ctx context.Context, accountId string, idTokenHash []byte, expirationDuration time.Duration, metadata *authenticationPkg.ClientMetadata, database *sql.DB) (*authenticationPkg.Authentication, error)
+	insertAuthenticationWithDetails func(ctx context.Context, accountId string, idTokenHash []byte, expirationDuration time.Duration, metadata *authenticationPkg.ClientMetadata, details *authenticationPkg.Details, database *sql.DB) (*authenticationPkg.Authentication, error)
+	insertDbscChallenge             func(ctx context.Context, challenge string, authenticationId string, expirationDuration time.Duration, db *sql.DB) error
 }
 
 // ClientMetadataFromContext derives the client information persisted with an authentication from
@@ -131,7 +137,18 @@ func ClientMetadataFromContext(ctx context.Context) *authenticationPkg.ClientMet
 	return metadata
 }
 
-func (m *Manager) CreateSession(ctx context.Context, authMethod string, emailAddress string, idTokenHash []byte) (*response.Response, *response_error.ResponseError) {
+// CreateSession signs in the account of the email address by the method, minting its first session.
+// The id token hash, where there is one, is what the sign-in was made from, which no second sign-in
+// may be made from again. The provider's method references are the methods an identity provider
+// stated it authenticated the person by; they are recorded with the authentication beside the
+// method where the manager records the details, and otherwise ignored.
+func (m *Manager) CreateSession(
+	ctx context.Context,
+	authMethod string,
+	emailAddress string,
+	idTokenHash []byte,
+	providerMethodReferences ...string,
+) (*response.Response, *response_error.ResponseError) {
 	if authMethod == "" {
 		return nil, &response_error.ResponseError{
 			ServerError: altshiftErrors.NewWithTrace(empty_error.New("authentication method")),
@@ -231,7 +248,16 @@ func (m *Manager) CreateSession(ctx context.Context, authMethod string, emailAdd
 	insertDbCtx, insertDbCancel := altshiftDatabase.MakeTimeoutCtx(ctx)
 	defer insertDbCancel()
 
-	authentication, err := m.insertAuthentication(insertDbCtx, accountId, idTokenHash, m.AuthenticationDuration, clientMetadata, m.Db)
+	var authentication *authenticationPkg.Authentication
+	if m.RecordAuthenticationDetails {
+		details := &authenticationPkg.Details{
+			EmailAddress:     accountEmailAddress,
+			MethodReferences: methodReferences(authMethod, providerMethodReferences),
+		}
+		authentication, err = m.insertAuthenticationWithDetails(insertDbCtx, accountId, idTokenHash, m.AuthenticationDuration, clientMetadata, details, m.Db)
+	} else {
+		authentication, err = m.insertAuthentication(insertDbCtx, accountId, idTokenHash, m.AuthenticationDuration, clientMetadata, m.Db)
+	}
 	if err != nil {
 		wrappedErr := altshiftErrors.New(fmt.Errorf("insert authentication: %w", err))
 		if errors.Is(err, databaseErrors.ErrIdTokenAlreadyUsed) {
@@ -853,6 +879,20 @@ func (m *Manager) MintSession(
 	}, nil
 }
 
+// methodReferences are the methods a sign-in was made by: the service's own first, then the
+// provider's, in lower case, each once.
+func methodReferences(authMethod string, providerMethodReferences []string) []string {
+	references := []string{authMethod}
+	for _, reference := range providerMethodReferences {
+		reference = strings.ToLower(strings.TrimSpace(reference))
+		if reference != "" && !slices.Contains(references, reference) {
+			references = append(references, reference)
+		}
+	}
+
+	return references
+}
+
 func New(
 	signer altshiftCryptoInterfaces.NamedSigner,
 	db *sql.DB,
@@ -879,6 +919,10 @@ func New(
 	config := session_manager_config.New(options...)
 
 	var fixedTenant *tenant.Tenant
+	if config.RecordAuthenticationDetails && config.InsertAuthenticationWithDetails == nil {
+		return nil, altshiftErrors.NewWithTrace(nil_error.New("insert authentication with details"))
+	}
+
 	if config.TenantId != "" || config.TenantName != "" {
 		var err error
 		fixedTenant, err = tenant.New(config.TenantId, config.TenantName)
@@ -888,21 +932,23 @@ func New(
 	}
 
 	return &Manager{
-		Signer:                    signer,
-		Db:                        db,
-		Issuer:                    issuer,
-		CookieDomain:              cookieDomain,
-		CookieName:                config.CookieName,
-		InitialSessionDuration:    config.InitialSessionDuration,
-		AuthenticationDuration:    config.AuthenticationDuration,
-		IdleDuration:              config.IdleDuration,
-		DbscChallengeDuration:     config.DbscChallengeDuration,
-		DbscRegisterPath:          config.DbscRegisterPath,
-		DbscAlgs:                  config.DbscAlgs,
-		SessionCookieOptions:      config.SessionCookieOptions,
-		Tenant:                    fixedTenant,
-		selectEmailAddressAccount: config.SelectEmailAddressAccount,
-		insertAuthentication:      config.InsertAuthentication,
-		insertDbscChallenge:       config.InsertDbscChallenge,
+		Signer:                          signer,
+		Db:                              db,
+		Issuer:                          issuer,
+		CookieDomain:                    cookieDomain,
+		CookieName:                      config.CookieName,
+		InitialSessionDuration:          config.InitialSessionDuration,
+		AuthenticationDuration:          config.AuthenticationDuration,
+		IdleDuration:                    config.IdleDuration,
+		DbscChallengeDuration:           config.DbscChallengeDuration,
+		DbscRegisterPath:                config.DbscRegisterPath,
+		DbscAlgs:                        config.DbscAlgs,
+		SessionCookieOptions:            config.SessionCookieOptions,
+		Tenant:                          fixedTenant,
+		RecordAuthenticationDetails:     config.RecordAuthenticationDetails,
+		selectEmailAddressAccount:       config.SelectEmailAddressAccount,
+		insertAuthentication:            config.InsertAuthentication,
+		insertAuthenticationWithDetails: config.InsertAuthenticationWithDetails,
+		insertDbscChallenge:             config.InsertDbscChallenge,
 	}, nil
 }

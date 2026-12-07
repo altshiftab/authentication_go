@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +14,8 @@ import (
 	apiKeyTesting "github.com/altshiftab/authentication_go/pkg/api_key/testing"
 	"github.com/altshiftab/authentication_go/pkg/database"
 	databaseErrors "github.com/altshiftab/authentication_go/pkg/database/errors"
+	authenticationPkg "github.com/altshiftab/authentication_go/pkg/database/types/authentication"
+	"github.com/altshiftab/utils_go/pkg/database/sql/postgres"
 )
 
 // The tests here are of the queries themselves, so they run against Postgres, where TEST_DATABASE_URL
@@ -319,4 +322,99 @@ func TestSchema_IndexesWhatIsDeletedBy(t *testing.T) {
 			}
 		})
 	}
+}
+
+// selectDetails is what the authentication's row records of the sign-in: the address and methods,
+// and whether each is NULL.
+func selectDetails(t *testing.T, db *sql.DB, authenticationId string) (sql.NullString, []string, bool) {
+	t.Helper()
+
+	var emailAddress sql.NullString
+	var methodReferences []string
+	var methodReferencesNull bool
+	if err := db.QueryRowContext(
+		t.Context(),
+		`SELECT email_address, COALESCE(method_references, '{}'::text[]), method_references IS NULL FROM authentication WHERE id = $1;`,
+		authenticationId,
+	).Scan(&emailAddress, postgres.TextArrayScanner{Target: &methodReferences}, &methodReferencesNull); err != nil {
+		t.Fatalf("select details: %v", err)
+	}
+
+	return emailAddress, methodReferences, methodReferencesNull
+}
+
+// The details of a sign-in are written with its authentication, in the one row, or not at all: an
+// authentication inserted without them names neither column, and one refused -- its token used once
+// already -- leaves no row behind to have them added to.
+func TestInsertAuthenticationWithDetails(t *testing.T) {
+	t.Parallel()
+
+	db := apiKeyTesting.Db(t)
+
+	testCases := []struct {
+		name    string
+		details *authenticationPkg.Details
+	}{
+		{name: "with the details", details: &authenticationPkg.Details{EmailAddress: "a@example.test", MethodReferences: []string{"ext", "pwd", "mfa"}}},
+		{name: "the service's method alone", details: &authenticationPkg.Details{EmailAddress: "a@example.test", MethodReferences: []string{"otp"}}},
+		{name: "without them"},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			account, err := apiKeyTesting.InsertAccount(t.Context(), db, strings.ToLower(rand.Text())+"@example.test", "")
+			if err != nil {
+				t.Fatalf("%s: insert account: %v", testCase.name, err)
+			}
+
+			idTokenHash := []byte(rand.Text())
+			var authentication *authenticationPkg.Authentication
+			if testCase.details != nil {
+				authentication, err = database.InsertAuthenticationWithDetails(t.Context(), account.Id, idTokenHash, time.Hour, nil, testCase.details, db)
+			} else {
+				authentication, err = database.InsertAuthentication(t.Context(), account.Id, idTokenHash, time.Hour, nil, db)
+			}
+			if err != nil || authentication == nil {
+				t.Fatalf("%s: insert: %+v, %v", testCase.name, authentication, err)
+			}
+
+			emailAddress, methodReferences, methodReferencesNull := selectDetails(t, db, authentication.Id)
+			if testCase.details == nil {
+				if emailAddress.Valid || !methodReferencesNull || authentication.EmailAddress != "" || authentication.MethodReferences != nil {
+					t.Errorf("%s: recorded %v and %q, returned %+v, want none", testCase.name, emailAddress, methodReferences, authentication)
+				}
+				return
+			}
+			if emailAddress.String != testCase.details.EmailAddress || !slices.Equal(methodReferences, testCase.details.MethodReferences) {
+				t.Errorf("%s: recorded %v and %q, want %+v", testCase.name, emailAddress, methodReferences, testCase.details)
+			}
+			if authentication.EmailAddress != testCase.details.EmailAddress || !slices.Equal(authentication.MethodReferences, testCase.details.MethodReferences) {
+				t.Errorf("%s: returned %+v, want %+v", testCase.name, authentication, testCase.details)
+			}
+
+			// The token again: refused, and nothing written.
+			before := countAuthentications(t, db, account.Id)
+			_, err = database.InsertAuthenticationWithDetails(t.Context(), account.Id, idTokenHash, time.Hour, nil, testCase.details, db)
+			if !errors.Is(err, databaseErrors.ErrIdTokenAlreadyUsed) {
+				t.Errorf("%s: the token again: %v, want %v", testCase.name, err, databaseErrors.ErrIdTokenAlreadyUsed)
+			}
+			if after := countAuthentications(t, db, account.Id); after != before {
+				t.Errorf("%s: the token again left %d authentications, want %d", testCase.name, after, before)
+			}
+		})
+	}
+}
+
+// countAuthentications is how many authentications the account has.
+func countAuthentications(t *testing.T, db *sql.DB, accountId string) int {
+	t.Helper()
+
+	var count int
+	if err := db.QueryRowContext(t.Context(), `SELECT count(*) FROM authentication WHERE account = $1;`, accountId).Scan(&count); err != nil {
+		t.Fatalf("count authentications: %v", err)
+	}
+
+	return count
 }

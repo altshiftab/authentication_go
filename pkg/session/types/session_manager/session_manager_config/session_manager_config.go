@@ -32,7 +32,9 @@ var (
 
 	DefaultSelectEmailAddressAccount = database.SelectEmailAddressAccount
 	DefaultInsertAuthentication      = database.InsertAuthentication
-	DefaultInsertDbscChallenge       = database.InsertDbscChallenge
+	// DefaultInsertAuthenticationWithDetails is the insert used where the details are recorded.
+	DefaultInsertAuthenticationWithDetails = database.InsertAuthenticationWithDetails
+	DefaultInsertDbscChallenge             = database.InsertDbscChallenge
 )
 
 type Config struct {
@@ -49,6 +51,12 @@ type Config struct {
 	SessionCookieOptions      []session_cookie_config.Option
 	TenantId                  string
 	TenantName                string
+
+	// RecordAuthenticationDetails records with each authentication the details of the sign-in, with
+	// InsertAuthenticationWithDetails in place of InsertAuthentication; see
+	// WithRecordAuthenticationDetails.
+	RecordAuthenticationDetails     bool
+	InsertAuthenticationWithDetails func(ctx context.Context, accountId string, idTokenHash []byte, expirationDuration time.Duration, metadata *authenticationPkg.ClientMetadata, details *authenticationPkg.Details, database *sql.DB) (*authenticationPkg.Authentication, error)
 }
 
 type Option func(*Config)
@@ -65,6 +73,8 @@ func New(options ...Option) *Config {
 		SelectEmailAddressAccount: DefaultSelectEmailAddressAccount,
 		InsertAuthentication:      DefaultInsertAuthentication,
 		InsertDbscChallenge:       DefaultInsertDbscChallenge,
+
+		InsertAuthenticationWithDetails: DefaultInsertAuthenticationWithDetails,
 	}
 	for _, option := range options {
 		option(config)
@@ -152,5 +162,23 @@ func WithTenant(id string, name string) Option {
 	return func(config *Config) {
 		config.TenantId = id
 		config.TenantName = name
+	}
+}
+
+// WithRecordAuthenticationDetails records with each authentication the account's email address and
+// the methods it was made by -- the session's own and those the identity provider stated -- which
+// an OpenID provider states in the ID tokens it issues for the session's holder. The authentication
+// table needs the columns authentication.Authentication declares for them: regenerate the schema
+// and apply it before turning this on. Off, the authentication is inserted as before, naming
+// neither.
+func WithRecordAuthenticationDetails(recordAuthenticationDetails bool) Option {
+	return func(config *Config) {
+		config.RecordAuthenticationDetails = recordAuthenticationDetails
+	}
+}
+
+func WithInsertAuthenticationWithDetails(insertAuthenticationWithDetails func(ctx context.Context, accountId string, idTokenHash []byte, expirationDuration time.Duration, metadata *authenticationPkg.ClientMetadata, details *authenticationPkg.Details, database *sql.DB) (*authenticationPkg.Authentication, error)) Option {
+	return func(config *Config) {
+		config.InsertAuthenticationWithDetails = insertAuthenticationWithDetails
 	}
 }

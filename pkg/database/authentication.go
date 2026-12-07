@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"time"
 
@@ -28,8 +29,11 @@ func isIdTokenUniqueViolation(err error) bool {
 }
 
 const (
-	authenticationInsertQuery        = `INSERT INTO authentication (account, created_at, expires_at, id_token_hash, ip_address, ip_address_country, ip_address_city, user_agent) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id;`
-	authenticationSelectRefreshQuery = `SELECT au.ended, au.expires_at, au.created_at, au.dbsc_public_key, au.session_expires_at, a.id, a.email_address, a.locked, c.id, c.name, COALESCE(a.roles, '{}'::text[]) AS roles FROM authentication au JOIN account a ON a.id = au.account LEFT JOIN customer c ON c.id = a.customer WHERE au.id = $1;`
+	authenticationInsertQuery = `INSERT INTO authentication (account, created_at, expires_at, id_token_hash, ip_address, ip_address_country, ip_address_city, user_agent) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id;`
+	// A query of its own, so that a service that does not record the details names no column its
+	// schema may not have.
+	authenticationInsertWithDetailsQuery = `INSERT INTO authentication (account, created_at, expires_at, id_token_hash, ip_address, ip_address_country, ip_address_city, user_agent, email_address, method_references) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id;`
+	authenticationSelectRefreshQuery     = `SELECT au.ended, au.expires_at, au.created_at, au.dbsc_public_key, au.session_expires_at, a.id, a.email_address, a.locked, c.id, c.name, COALESCE(a.roles, '{}'::text[]) AS roles FROM authentication au JOIN account a ON a.id = au.account LEFT JOIN customer c ON c.id = a.customer WHERE au.id = $1;`
 	// The key is written only where none is: a session bound to one device is never moved to another.
 	authenticationUpdateWithDbscPublicKeyQuery       = `UPDATE authentication SET dbsc_public_key = $1 WHERE id = $2 AND dbsc_public_key IS NULL;`
 	authenticationSelectDbscPublicKeyRegisteredQuery = `SELECT dbsc_public_key IS NOT NULL FROM authentication WHERE id = $1;`
@@ -44,6 +48,46 @@ func InsertAuthentication(
 	idTokenHash []byte,
 	expirationDuration time.Duration,
 	metadata *authenticationPkg.ClientMetadata,
+	database *sql.DB,
+) (*authenticationPkg.Authentication, error) {
+	return insertAuthentication(ctx, accountId, idTokenHash, expirationDuration, metadata, nil, database)
+}
+
+// InsertAuthenticationWithDetails is InsertAuthentication recording the details of the sign-in in the
+// same row, so that an authentication is never there without them. The authentication table needs
+// the email_address and method_references columns of authenticationPkg.Authentication.
+func InsertAuthenticationWithDetails(
+	ctx context.Context,
+	accountId string,
+	idTokenHash []byte,
+	expirationDuration time.Duration,
+	metadata *authenticationPkg.ClientMetadata,
+	details *authenticationPkg.Details,
+	database *sql.DB,
+) (*authenticationPkg.Authentication, error) {
+	if details == nil {
+		return nil, altshiftErrors.NewWithTrace(nil_error.New("authentication details"))
+	}
+
+	if details.EmailAddress == "" {
+		return nil, altshiftErrors.NewWithTrace(empty_error.New("authentication details email address"))
+	}
+
+	if len(details.MethodReferences) == 0 || slices.Contains(details.MethodReferences, "") {
+		return nil, altshiftErrors.NewWithTrace(empty_error.New("authentication details method reference"))
+	}
+
+	return insertAuthentication(ctx, accountId, idTokenHash, expirationDuration, metadata, details, database)
+}
+
+// insertAuthentication inserts the authentication, with the details where they are given.
+func insertAuthentication(
+	ctx context.Context,
+	accountId string,
+	idTokenHash []byte,
+	expirationDuration time.Duration,
+	metadata *authenticationPkg.ClientMetadata,
+	details *authenticationPkg.Details,
 	database *sql.DB,
 ) (*authenticationPkg.Authentication, error) {
 	if accountId == "" {
@@ -88,9 +132,8 @@ func InsertAuthentication(
 		}
 	}
 
-	row := database.QueryRowContext(
-		ctx,
-		authenticationInsertQuery,
+	query := authenticationInsertQuery
+	args := []any{
 		accountId,
 		now,
 		expiresAt,
@@ -99,7 +142,13 @@ func InsertAuthentication(
 		ipAddressCountryArg,
 		ipAddressCityArg,
 		userAgentArg,
-	)
+	}
+	if details != nil {
+		query = authenticationInsertWithDetailsQuery
+		args = append(args, details.EmailAddress, details.MethodReferences)
+	}
+
+	row := database.QueryRowContext(ctx, query, args...)
 	if row == nil {
 		return nil, altshiftErrors.NewWithTrace(nil_error.New("sql row"))
 	}
@@ -125,6 +174,10 @@ func InsertAuthentication(
 		authentication.IpAddressCountry = metadata.IpAddressCountry
 		authentication.IpAddressCity = metadata.IpAddressCity
 		authentication.UserAgent = metadata.UserAgent
+	}
+	if details != nil {
+		authentication.EmailAddress = details.EmailAddress
+		authentication.MethodReferences = slices.Clone(details.MethodReferences)
 	}
 
 	return authentication, nil

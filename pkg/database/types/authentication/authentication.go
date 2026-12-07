@@ -23,6 +23,20 @@ type Authentication struct {
 	// the session began to sit idle, which its refresh is measured against, since it presents no
 	// token of its own. Recorded when the session is bound and at every refresh.
 	SessionExpiresAt *time.Time `postgres:"session_expires_at,nullable"`
+	// EmailAddress is the account's address when the authentication was made, and MethodReferences
+	// the methods it was made by as an "amr" claim names them: the service's own first, then those
+	// the identity provider stated it used. They are what an OpenID provider's ID tokens state of a
+	// sign-in, and are recorded only where the session manager is configured to; see
+	// session_manager_config.WithRecordAuthenticationDetails.
+	EmailAddress     string   `postgres:"email_address,nullable"`
+	MethodReferences []string `postgres:"method_references,nullable"`
+}
+
+// Details are what of a sign-in is recorded with its authentication where the session manager is
+// configured to: see Authentication.EmailAddress and Authentication.MethodReferences.
+type Details struct {
+	EmailAddress     string
+	MethodReferences []string
 }
 
 // ClientMetadata holds request-derived client information persisted alongside an

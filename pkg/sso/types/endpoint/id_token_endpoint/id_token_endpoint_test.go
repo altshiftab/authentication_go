@@ -7,9 +7,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/altshiftab/authentication_go/pkg/session/types/authentication_method"
 	"github.com/altshiftab/authentication_go/pkg/session/types/session_manager"
 	ssoTesting "github.com/altshiftab/authentication_go/pkg/sso/testing"
 	"github.com/altshiftab/authentication_go/pkg/sso/types/endpoint/id_token_endpoint/id_token_endpoint_config"
@@ -620,6 +622,76 @@ func TestEndpointClaims(t *testing.T) {
 			}
 
 			muxTesting.TestArgs(t, args, httpServer.URL)
+		})
+	}
+}
+
+// The methods the provider stated in the token reach what a session manager recording the details
+// records, after the service's own.
+func TestEndpoint_RecordsProviderMethods(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name        string
+		amr         []string
+		wantMethods []string
+	}{
+		{name: "stated", amr: []string{"pwd", "mfa"}, wantMethods: []string{authentication_method.Sso, "pwd", "mfa"}},
+		{name: "not stated", wantMethods: []string{authentication_method.Sso}},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			recorder, err := ssoTesting.NewRecorder(sessionManager)
+			if err != nil {
+				t.Fatalf("%s: new recorder: %v", testCase.name, err)
+			}
+
+			testEndpoint, err := New[*ssoTesting.ProviderClaims](defaultPath)
+			if err != nil {
+				t.Fatalf("%s: new endpoint: %v", testCase.name, err)
+			}
+			if err := testEndpoint.Initialize(idTokenAuthenticator, recorder.Manager, testAudience, testIssuers); err != nil {
+				t.Fatalf("%s: initialize: %v", testCase.name, err)
+			}
+
+			mux := &muxPkg.Mux{}
+			mux.Add(testEndpoint.Endpoint.Endpoint)
+			httpServer := httptest.NewServer(mux)
+			defer httpServer.Close()
+
+			payload := map[string]any{
+				"iss":           testIssuer,
+				"aud":           testAudience,
+				"iat":           time.Now().Add(-1 * time.Minute).Unix(),
+				"nbf":           time.Now().Add(-1 * time.Minute).Unix(),
+				"exp":           time.Now().Add(10 * time.Minute).Unix(),
+				"verified":      true,
+				"email_address": ssoTesting.EmailAddress,
+			}
+			if testCase.amr != nil {
+				payload["amr"] = testCase.amr
+			}
+			token := altshiftJwtToken.Token{Header: map[string]any{"typ": "JWT", "kid": ssoTesting.KeyId}, Payload: payload}
+			tokenString, err := token.Encode(idTokenMethod)
+			if err != nil {
+				t.Fatalf("%s: token encode: %v", testCase.name, err)
+			}
+
+			muxTesting.TestArgs(t, &muxTesting.Args{
+				Path:               testEndpoint.Path,
+				Method:             testEndpoint.Method,
+				Headers:            [][2]string{{"Authorization", "Bearer " + tokenString}},
+				ExpectedStatusCode: http.StatusNoContent,
+			}, httpServer.URL)
+
+			recorded := recorder.Recorded()
+			if len(recorded) != 1 || recorded[0] == nil || recorded[0].EmailAddress != ssoTesting.EmailAddress ||
+				!slices.Equal(recorded[0].MethodReferences, testCase.wantMethods) {
+				t.Errorf("%s: recorded %+v, want %s and %q", testCase.name, recorded, ssoTesting.EmailAddress, testCase.wantMethods)
+			}
 		})
 	}
 }

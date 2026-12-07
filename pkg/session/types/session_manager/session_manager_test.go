@@ -190,6 +190,18 @@ func TestNew(t *testing.T) {
 			options:      []session_manager_config.Option{session_manager_config.WithTenant("ac:me", "Acme AB")},
 			wantErr:      true,
 		},
+		{
+			name:         "recording the details with no insert to record them by",
+			signer:       signer,
+			db:           db,
+			issuer:       testIssuer,
+			cookieDomain: testCookieDomain,
+			options: []session_manager_config.Option{
+				session_manager_config.WithRecordAuthenticationDetails(true),
+				session_manager_config.WithInsertAuthenticationWithDetails(nil),
+			},
+			wantErr: true,
+		},
 		{name: "nil signer", signer: nil, db: db, issuer: testIssuer, cookieDomain: testCookieDomain, wantErr: true},
 		{name: "nil db", signer: signer, db: nil, issuer: testIssuer, cookieDomain: testCookieDomain, wantErr: true},
 		{name: "empty issuer", signer: signer, db: db, issuer: "", cookieDomain: testCookieDomain, wantErr: true},
@@ -1924,6 +1936,79 @@ func TestManager_FixedTenant(t *testing.T) {
 			}
 			if parsed.TenantId != testCase.wantTenantId {
 				t.Errorf("tenant id: got %q, want %q", parsed.TenantId, testCase.wantTenantId)
+			}
+		})
+	}
+}
+
+// A manager recording the details writes them with the authentication, through the insert that
+// takes them: the account's address, and the service's method before the provider's. One that does
+// not records the authentication as before, and the provider's methods go nowhere.
+func TestManager_RecordAuthenticationDetails(t *testing.T) {
+	t.Parallel()
+
+	signer := newTestSigner(t)
+
+	testCases := []struct {
+		name            string
+		record          bool
+		authMethod      string
+		providerMethods []string
+		wantDetails     *authenticationPkg.Details
+	}{
+		{
+			name:            "recorded, with the provider's methods",
+			record:          true,
+			authMethod:      authentication_method.Sso,
+			providerMethods: []string{"pwd", "MFA", " mfa ", "", "ext"},
+			wantDetails:     &authenticationPkg.Details{EmailAddress: testEmail, MethodReferences: []string{"ext", "pwd", "mfa"}},
+		},
+		{
+			name:        "recorded, the service's method alone",
+			record:      true,
+			authMethod:  authentication_method.MagicLink,
+			wantDetails: &authenticationPkg.Details{EmailAddress: testEmail, MethodReferences: []string{"otp"}},
+		},
+		{name: "not recorded", authMethod: authentication_method.Sso, providerMethods: []string{"pwd", "mfa"}},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			account := newAccount()
+			authentication := newAuthentication()
+			authentication.Account = account
+			stubbed := &stubs{account: account, authentication: authentication}
+
+			var recorded []*authenticationPkg.Details
+			m := newManager(t, signer, stubbed,
+				session_manager_config.WithRecordAuthenticationDetails(testCase.record),
+				session_manager_config.WithInsertAuthenticationWithDetails(
+					func(_ context.Context, _ string, _ []byte, _ time.Duration, _ *authenticationPkg.ClientMetadata, details *authenticationPkg.Details, _ *sql.DB) (*authenticationPkg.Authentication, error) {
+						recorded = append(recorded, details)
+						return authentication, nil
+					},
+				),
+			)
+			t.Cleanup(func() { _ = m.Db.Close() })
+
+			// The address signed in with, in another case than the account's, is not what is recorded.
+			if _, responseError := m.CreateSession(t.Context(), testCase.authMethod, strings.ToUpper(testEmail), []byte("hash"), testCase.providerMethods...); responseError != nil {
+				t.Fatalf("%s: create session: %+v", testCase.name, responseError)
+			}
+
+			if testCase.wantDetails == nil {
+				if len(recorded) != 0 || stubbed.insertedAuth != 1 {
+					t.Errorf("%s: recorded %+v, inserted %d without, want one insert without", testCase.name, recorded, stubbed.insertedAuth)
+				}
+				return
+			}
+			if stubbed.insertedAuth != 0 || len(recorded) != 1 || recorded[0] == nil {
+				t.Fatalf("%s: recorded %+v, inserted %d without, want one insert with the details", testCase.name, recorded, stubbed.insertedAuth)
+			}
+			if got := recorded[0]; got.EmailAddress != testCase.wantDetails.EmailAddress || !slices.Equal(got.MethodReferences, testCase.wantDetails.MethodReferences) {
+				t.Errorf("%s: recorded %+v, want %+v", testCase.name, got, testCase.wantDetails)
 			}
 		})
 	}

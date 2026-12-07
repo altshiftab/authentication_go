@@ -127,6 +127,15 @@ func (c *AuthenticationContext) HasAnyMethodReference(methodReferences []string)
 	return false
 }
 
+// StatedMethodReferences are the methods the provider stated, and none for a nil context: what a
+// session manager recording the details of a sign-in records beside its own method.
+func (c *AuthenticationContext) StatedMethodReferences() []string {
+	if c == nil {
+		return nil
+	}
+	return c.MethodReferences
+}
+
 // StrongAuthentication reports whether the sign-in was at least as strong as multi-factor, by
 // StrongAuthenticationMethodReferences.
 func (c *AuthenticationContext) StrongAuthentication() bool {

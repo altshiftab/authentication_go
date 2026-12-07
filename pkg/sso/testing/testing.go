@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -401,4 +402,65 @@ func SetUp() (*session_manager.Manager, *authenticator.AuthenticatorWithKeyHandl
 	}
 
 	return sessionManager, idTokenAuthenticator, oauthConfig, idTokenMethod
+}
+
+// Recorder is a session manager of SetUp's kind that records the details of every sign-in, with
+// what it has recorded.
+type Recorder struct {
+	Manager *session_manager.Manager
+
+	mutex    sync.Mutex
+	recorded []*authenticationPkg.Details
+}
+
+// Recorded is what the manager has recorded so far.
+func (r *Recorder) Recorded() []*authenticationPkg.Details {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+
+	return slices.Clone(r.recorded)
+}
+
+// NewRecorder is a manager with the signer, database, issuer and domain of the one SetUp made, that
+// signs in its account and records the details of each sign-in.
+func NewRecorder(base *session_manager.Manager) (*Recorder, error) {
+	if base == nil {
+		return nil, nil_error.New("session manager")
+	}
+
+	recorder := &Recorder{}
+	manager, err := session_manager.New(
+		base.Signer,
+		base.Db,
+		base.Issuer,
+		base.CookieDomain,
+		session_manager_config.WithSelectEmailAddressAccount(
+			func(context.Context, string, *sql.DB) (*accountPkg.Account, error) {
+				return testAccount, nil
+			},
+		),
+		session_manager_config.WithRecordAuthenticationDetails(true),
+		session_manager_config.WithInsertAuthenticationWithDetails(
+			func(_ context.Context, _ string, _ []byte, expirationDuration time.Duration, _ *authenticationPkg.ClientMetadata, details *authenticationPkg.Details, _ *sql.DB) (*authenticationPkg.Authentication, error) {
+				recorder.mutex.Lock()
+				recorder.recorded = append(recorder.recorded, details)
+				recorder.mutex.Unlock()
+
+				createdAt := time.Now()
+				expiresAt := createdAt.Add(expirationDuration)
+				return &authenticationPkg.Authentication{Id: AuthenticationId, Account: testAccount, CreatedAt: &createdAt, ExpiresAt: &expiresAt}, nil
+			},
+		),
+		session_manager_config.WithInsertDbscChallenge(
+			func(context.Context, string, string, time.Duration, *sql.DB) error {
+				return nil
+			},
+		),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("session manager new: %w", err)
+	}
+	recorder.Manager = manager
+
+	return recorder, nil
 }

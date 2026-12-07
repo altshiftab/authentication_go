@@ -8,10 +8,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/altshiftab/authentication_go/pkg/database/types/oauth_flow"
+	"github.com/altshiftab/authentication_go/pkg/session/types/authentication_method"
 	"github.com/altshiftab/authentication_go/pkg/session/types/session_manager"
 	ssoErrors "github.com/altshiftab/authentication_go/pkg/sso/errors"
 	"github.com/altshiftab/authentication_go/pkg/sso/errors/oauth_error"
@@ -311,12 +313,27 @@ func runSignInWith[T provider_claims.ProviderClaims](
 ) {
 	t.Helper()
 
+	runSignInThrough[T](t, sessionManager, clientConfig, codeVerifier, code, args, options...)
+}
+
+// runSignInThrough is runSignInWith minting the session through the manager.
+func runSignInThrough[T provider_claims.ProviderClaims](
+	t *testing.T,
+	manager *session_manager.Manager,
+	clientConfig *altshiftOauth2Config.Config,
+	codeVerifier string,
+	code string,
+	args *muxTesting.Args,
+	options ...callback_endpoint_config.Option,
+) {
+	t.Helper()
+
 	testEndpoint, err := New[T](defaultPath, options...)
 	if err != nil {
 		t.Fatalf("new endpoint: %v", err)
 	}
 
-	if err := testEndpoint.Initialize(testOrigin, clientConfig, idTokenAuthenticator, sessionManager); err != nil {
+	if err := testEndpoint.Initialize(testOrigin, clientConfig, idTokenAuthenticator, manager); err != nil {
 		t.Fatalf("test endpoint initialize: %v", err)
 	}
 
@@ -767,4 +784,45 @@ func clientConfigOf(t *testing.T, clientId string) *altshiftOauth2Config.Config 
 	clientConfig.ClientID = clientId
 
 	return &clientConfig
+}
+
+// The methods the provider stated reach what a session manager recording the details records,
+// after the service's own.
+func TestEndpoint_RecordsProviderMethods(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name        string
+		code        string
+		wantMethods []string
+	}{
+		{name: "stated", code: testing2.OauthStrongAuthenticationCode, wantMethods: []string{authentication_method.Sso, "pwd", "mfa"}},
+		{name: "not stated", code: testing2.OauthCode, wantMethods: []string{authentication_method.Sso}},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			recorder, err := testing2.NewRecorder(sessionManager)
+			if err != nil {
+				t.Fatalf("%s: new recorder: %v", testCase.name, err)
+			}
+
+			runSignInThrough[*testing2.ProviderClaims](
+				t,
+				recorder.Manager,
+				oauthConfig,
+				testing2.CodeVerifier,
+				testCase.code,
+				&muxTesting.Args{ExpectedStatusCode: http.StatusSeeOther, ExpectedHeaders: [][2]string{{"Location", testing2.RedirectUrl}}},
+			)
+
+			recorded := recorder.Recorded()
+			if len(recorded) != 1 || recorded[0] == nil || recorded[0].EmailAddress != testing2.EmailAddress ||
+				!slices.Equal(recorded[0].MethodReferences, testCase.wantMethods) {
+				t.Errorf("%s: recorded %+v, want %s and %q", testCase.name, recorded, testing2.EmailAddress, testCase.wantMethods)
+			}
+		})
+	}
 }
