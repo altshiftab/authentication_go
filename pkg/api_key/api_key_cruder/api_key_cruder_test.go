@@ -393,8 +393,8 @@ func TestRecordMint(t *testing.T) {
 }
 
 /*
- * The account comes back with what the claims are built from, its customer among them: the join is
- * a left one, so an account belonging to no customer is minted for as well as one that belongs to
+ * The account comes back with what the claims are built from, its tenant among them: the join is
+ * a left one, so an account belonging to no tenant is minted for as well as one that belongs to
  * one, and only the second carries a tenant.
  */
 func TestRecordMintAccount(t *testing.T) {
@@ -402,27 +402,27 @@ func TestRecordMintAccount(t *testing.T) {
 
 	db := apiKeyTesting.Db(t)
 
-	customerName := apiKeyTesting.Unique("Mint Customer")
-	customerId, err := apiKeyTesting.InsertCustomer(t.Context(), db, customerName)
+	tenantName := apiKeyTesting.Unique("Mint Tenant")
+	tenantId, err := apiKeyTesting.InsertTenant(t.Context(), db, tenantName)
 	if err != nil {
-		t.Fatalf("insert customer: %v", err)
+		t.Fatalf("insert tenant: %v", err)
 	}
 
 	testCases := []struct {
 		name         string
 		emailAddress string
-		customerId   string
+		tenantId     string
 		roles        []string
 	}{
-		{name: "with a customer", emailAddress: apiKeyTesting.Unique("api-key-tenant@example.com"), customerId: customerId, roles: []string{"admin", testRole}},
-		{name: "with no customer and no roles", emailAddress: apiKeyTesting.Unique("api-key-no-tenant@example.com")},
+		{name: "with a tenant", emailAddress: apiKeyTesting.Unique("api-key-tenant@example.com"), tenantId: tenantId, roles: []string{"admin", testRole}},
+		{name: "with no tenant and no roles", emailAddress: apiKeyTesting.Unique("api-key-no-tenant@example.com")},
 	}
 
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 
-			account, err := apiKeyTesting.InsertAccount(t.Context(), db, testCase.emailAddress, testCase.customerId, testCase.roles...)
+			account, err := apiKeyTesting.InsertAccount(t.Context(), db, testCase.emailAddress, testCase.tenantId, testCase.roles...)
 			if err != nil {
 				t.Fatalf("insert account: %v", err)
 			}
@@ -441,14 +441,14 @@ func TestRecordMintAccount(t *testing.T) {
 				t.Errorf("roles: got %v, want %v", minted.Roles, account.Roles)
 			}
 
-			if testCase.customerId == "" {
-				if minted.Customer != nil {
-					t.Errorf("customer: got %+v, want none", minted.Customer)
+			if testCase.tenantId == "" {
+				if minted.Tenant != nil {
+					t.Errorf("tenant: got %+v, want none", minted.Tenant)
 				}
 				return
 			}
-			if minted.Customer == nil || minted.Customer.Id != testCase.customerId || minted.Customer.Name != customerName {
-				t.Errorf("customer: got %+v, want %q", minted.Customer, testCase.customerId)
+			if minted.Tenant == nil || minted.Tenant.Id != testCase.tenantId || minted.Tenant.Name != tenantName {
+				t.Errorf("tenant: got %+v, want %q", minted.Tenant, testCase.tenantId)
 			}
 		})
 	}

@@ -35,7 +35,7 @@ func TestSchema(t *testing.T) {
 	}{
 		{name: "pgcrypto", want: "CREATE EXTENSION IF NOT EXISTS pgcrypto;"},
 		{name: "citext", want: "CREATE EXTENSION IF NOT EXISTS citext;"},
-		{name: "customer", want: "CREATE TABLE customer ("},
+		{name: "tenant", want: "CREATE TABLE tenant ("},
 		{name: "account", want: "CREATE TABLE account ("},
 		{name: "authentication", want: "CREATE TABLE authentication ("},
 		{name: "api_key", want: "CREATE TABLE api_key ("},
@@ -194,8 +194,8 @@ func TestInsertRefuses(t *testing.T) {
 
 	ctx := t.Context()
 
-	if _, err := InsertCustomer(ctx, nil, "a customer"); err == nil {
-		t.Error("A customer was inserted into no database.")
+	if _, err := InsertTenant(ctx, nil, "a tenant"); err == nil {
+		t.Error("A tenant was inserted into no database.")
 	}
 	if _, err := InsertAccount(ctx, nil, "a@example.com", ""); err == nil {
 		t.Error("An account was inserted into no database.")
@@ -207,32 +207,32 @@ func TestInsertRefuses(t *testing.T) {
 	_, err := InsertAccount(ctx, &sql.DB{}, "", "")
 	altshiftTestingCmp.CompareErr(t, err, empty_error.New("email address"))
 
-	_, err = InsertCustomer(ctx, &sql.DB{}, "")
+	_, err = InsertTenant(ctx, &sql.DB{}, "")
 	altshiftTestingCmp.CompareErr(t, err, empty_error.New("name"))
 
-	_, err = InsertCustomer(ctx, nil, "a customer")
+	_, err = InsertTenant(ctx, nil, "a tenant")
 	altshiftTestingCmp.CompareErr(t, err, nil_error.New("sql db"))
 }
 
-// What the tests insert is what the tables then hold, with the customer joined where there is one.
+// What the tests insert is what the tables then hold, with the tenant joined where there is one.
 func TestInsertAccount(t *testing.T) {
 	t.Parallel()
 
 	db := Db(t)
 	ctx := t.Context()
 
-	customerId, err := InsertCustomer(ctx, db, Unique("Example"))
+	tenantId, err := InsertTenant(ctx, db, Unique("Example"))
 	if err != nil {
-		t.Fatalf("insert customer: %v", err)
+		t.Fatalf("insert tenant: %v", err)
 	}
 
 	testCases := []struct {
 		name         string
 		emailAddress string
-		customerId   string
+		tenantId     string
 		roles        []string
 	}{
-		{name: "with a customer and roles", emailAddress: Unique("customer@example.com"), customerId: customerId, roles: []string{"admin", "user"}},
+		{name: "with a tenant and roles", emailAddress: Unique("tenant@example.com"), tenantId: tenantId, roles: []string{"admin", "user"}},
 		{name: "with neither", emailAddress: Unique("alone@example.com")},
 	}
 
@@ -240,27 +240,27 @@ func TestInsertAccount(t *testing.T) {
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 
-			account, err := InsertAccount(ctx, db, testCase.emailAddress, testCase.customerId, testCase.roles...)
+			account, err := InsertAccount(ctx, db, testCase.emailAddress, testCase.tenantId, testCase.roles...)
 			if err != nil {
 				t.Fatalf("insert account: %v", err)
 			}
 
 			var emailAddress string
-			var customer sql.NullString
+			var tenant sql.NullString
 			var roles string
 			if err := db.QueryRowContext(
 				ctx,
 				`SELECT email_address, customer, array_to_string(roles, ',') FROM account WHERE id = $1;`,
 				account.Id,
-			).Scan(&emailAddress, &customer, &roles); err != nil {
+			).Scan(&emailAddress, &tenant, &roles); err != nil {
 				t.Fatalf("select account: %v", err)
 			}
 
 			if emailAddress != testCase.emailAddress {
 				t.Errorf("email address: got %q", emailAddress)
 			}
-			if customer.String != testCase.customerId {
-				t.Errorf("customer: got %q, want %q", customer.String, testCase.customerId)
+			if tenant.String != testCase.tenantId {
+				t.Errorf("tenant: got %q, want %q", tenant.String, testCase.tenantId)
 			}
 			if roles != strings.Join(testCase.roles, ",") {
 				t.Errorf("roles: got %q, want %v", roles, testCase.roles)

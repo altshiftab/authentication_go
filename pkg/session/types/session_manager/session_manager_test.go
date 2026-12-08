@@ -21,7 +21,7 @@ import (
 	databaseErrors "github.com/altshiftab/authentication_go/pkg/database/errors"
 	accountPkg "github.com/altshiftab/authentication_go/pkg/database/types/account"
 	authenticationPkg "github.com/altshiftab/authentication_go/pkg/database/types/authentication"
-	"github.com/altshiftab/authentication_go/pkg/database/types/customer"
+	"github.com/altshiftab/authentication_go/pkg/database/types/tenant"
 	sessionErrors "github.com/altshiftab/authentication_go/pkg/session/errors"
 	"github.com/altshiftab/authentication_go/pkg/session/types/authentication_method"
 	"github.com/altshiftab/authentication_go/pkg/session/types/authorizer_request_parser"
@@ -130,9 +130,9 @@ func newAccount() *accountPkg.Account {
 	}
 }
 
-func newAccountWithCustomer() *accountPkg.Account {
+func newAccountWithTenant() *accountPkg.Account {
 	a := newAccount()
-	a.Customer = &customer.Customer{Id: "cust-id", Name: "Acme"}
+	a.Tenant = &tenant.Tenant{Id: "cust-id", Name: "Acme"}
 	return a
 }
 
@@ -284,11 +284,11 @@ func TestManager_CreateSession(t *testing.T) {
 			wantHeader: []string{"Set-Cookie", "Secure-Session-Registration"},
 		},
 		{
-			name:         "success with customer",
+			name:         "success with tenant",
 			authMethod:   authentication_method.Sso,
 			emailAddress: testEmail,
 			stubs: &stubs{
-				account:        newAccountWithCustomer(),
+				account:        newAccountWithTenant(),
 				authentication: newAuthentication(),
 			},
 			wantBareOK: true,
@@ -373,27 +373,27 @@ func TestManager_CreateSession(t *testing.T) {
 			},
 		},
 		{
-			name:         "customer empty id",
+			name:         "tenant empty id",
 			authMethod:   authentication_method.Sso,
 			emailAddress: testEmail,
 			stubs: &stubs{
 				account: &accountPkg.Account{
 					Id:           testAccountId,
 					EmailAddress: testEmail,
-					Customer:     &customer.Customer{Name: "Acme"},
+					Tenant:       &tenant.Tenant{Name: "Acme"},
 				},
 				authentication: newAuthentication(),
 			},
 		},
 		{
-			name:         "customer empty name",
+			name:         "tenant empty name",
 			authMethod:   authentication_method.Sso,
 			emailAddress: testEmail,
 			stubs: &stubs{
 				account: &accountPkg.Account{
 					Id:           testAccountId,
 					EmailAddress: testEmail,
-					Customer:     &customer.Customer{Id: "cust-id"},
+					Tenant:       &tenant.Tenant{Id: "cust-id"},
 				},
 				authentication: newAuthentication(),
 			},
@@ -1431,7 +1431,7 @@ func TestManager_MintToken_AuthenticationMethod(t *testing.T) {
 	signer := newTestSigner(t)
 
 	authentication := newAuthentication()
-	authentication.Account = newAccountWithCustomer()
+	authentication.Account = newAccountWithTenant()
 	authentication.Account.Roles = []string{"admin", "user"}
 
 	m := newManager(t, signer, &stubs{account: authentication.Account, authentication: authentication})
@@ -1473,7 +1473,7 @@ func TestManager_MintToken_AuthenticationMethod(t *testing.T) {
 			t.Errorf("%s: amr %v, want [%s]", authenticationMethod, claims.AuthenticationMethods, authenticationMethod)
 		}
 		if claims.AuthorizedParty != "cust-id:Acme" {
-			t.Errorf("%s: azp %q, want the account's customer", authenticationMethod, claims.AuthorizedParty)
+			t.Errorf("%s: azp %q, want the account's tenant", authenticationMethod, claims.AuthorizedParty)
 		}
 
 		minted[authenticationMethod] = sessionTokenString
@@ -1842,7 +1842,7 @@ func TestClientMetadataFromContext(t *testing.T) {
 	}
 }
 
-// A login serving one tenant alone mints every session for that tenant, whatever customer its
+// A login serving one tenant alone mints every session for that tenant, whatever tenant its
 // accounts have -- in its own database they have none -- and a service restricted to the tenant
 // admits the sessions it mints, whether at sign-in or at a refresh.
 func TestManager_FixedTenant(t *testing.T) {
@@ -1864,22 +1864,22 @@ func TestManager_FixedTenant(t *testing.T) {
 		wantAdmission bool
 	}{
 		{
-			name:          "the fixed tenant for an account of no customer",
+			name:          "the fixed tenant for an account of no tenant",
 			options:       withFixedTenant,
 			account:       newAccount,
 			wantTenantId:  fixedTenantId,
 			wantAdmission: true,
 		},
 		{
-			name:          "the fixed tenant over the account's customer",
+			name:          "the fixed tenant over the account's tenant",
 			options:       withFixedTenant,
-			account:       newAccountWithCustomer,
+			account:       newAccountWithTenant,
 			wantTenantId:  fixedTenantId,
 			wantAdmission: true,
 		},
 		{
-			name:         "the account's customer, without a fixed tenant",
-			account:      newAccountWithCustomer,
+			name:         "the account's tenant, without a fixed tenant",
+			account:      newAccountWithTenant,
 			wantTenantId: "cust-id",
 		},
 		{

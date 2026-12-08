@@ -9,7 +9,7 @@ import (
 	"testing"
 
 	"github.com/altshiftab/authentication_go/pkg/database/types/account"
-	"github.com/altshiftab/authentication_go/pkg/database/types/customer"
+	"github.com/altshiftab/authentication_go/pkg/database/types/tenant"
 )
 
 // rowDriver is a minimal database/sql driver that returns a single, pre-configured
@@ -70,7 +70,7 @@ var accountColumns = []string{"id", "locked", "id", "name", "roles"}
 // SelectEmailAddressAccount. It is a regression test for a bug where the scanned
 // "locked" column was never assigned to the returned Account, which let locked
 // accounts create sessions (session_manager.CreateSession refuses locked
-// accounts). It also verifies the customer join and roles are mapped.
+// accounts). It also verifies the tenant join and roles are mapped.
 func TestSelectEmailAddressAccount_Scan(t *testing.T) {
 	t.Parallel()
 
@@ -114,17 +114,17 @@ func TestSelectEmailAddressAccount_Scan(t *testing.T) {
 			},
 		},
 		{
-			name: "account with customer",
+			name: "account with tenant",
 			args: args{
 				emailAddress: "user@example.com",
 				columns:      accountColumns,
-				values:       []driver.Value{"account-id", false, "customer-id", "Customer Name", []byte("{}")},
+				values:       []driver.Value{"account-id", false, "tenant-id", "Tenant Name", []byte("{}")},
 			},
 			want: &account.Account{
 				Id:           "account-id",
 				EmailAddress: "user@example.com",
 				Locked:       false,
-				Customer:     &customer.Customer{Id: "customer-id", Name: "Customer Name"},
+				Tenant:       &tenant.Tenant{Id: "tenant-id", Name: "Tenant Name"},
 				Roles:        []string{},
 			},
 		},

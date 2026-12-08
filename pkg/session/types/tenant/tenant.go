@@ -1,9 +1,9 @@
 // Package tenant is the party a session is minted for, which a session token names in its
 // authorized party claim as "<id>:<name>" and an authorizer restricted to one tenant holds it to.
 //
-// A login serving every tenant takes it from the account's customer. A login serving one tenant
-// alone fixes it: the accounts in its database are that tenant's members, and none of them carries
-// a customer.
+// A login serving every tenant takes it from the tenant the account belongs to. A login serving one
+// tenant alone fixes it: the accounts in its database are that tenant's members, and none of them
+// names a tenant.
 package tenant
 
 import (
@@ -54,8 +54,8 @@ func (t *Tenant) AuthorizedParty() string {
 }
 
 // Of is the tenant a session of the account is minted for: the fixed one where the service has
-// one, which stands for every account it signs in, and otherwise the account's customer. It is nil
-// for an account of no customer in a service with no fixed tenant.
+// one, which stands for every account it signs in, and otherwise the tenant the account belongs to.
+// It is nil for an account belonging to no tenant in a service with no fixed tenant.
 func Of(fixed *Tenant, account *accountPkg.Account) (*Tenant, error) {
 	if fixed != nil {
 		return fixed, nil
@@ -65,18 +65,18 @@ func Of(fixed *Tenant, account *accountPkg.Account) (*Tenant, error) {
 		return nil, altshiftErrors.NewWithTrace(nil_error.New("account"))
 	}
 
-	customer := account.Customer
-	if customer == nil {
+	accountTenant := account.Tenant
+	if accountTenant == nil {
 		return nil, nil
 	}
 
-	if customer.Id == "" {
-		return nil, altshiftErrors.NewWithTrace(empty_error.New("account customer id"))
+	if accountTenant.Id == "" {
+		return nil, altshiftErrors.NewWithTrace(empty_error.New("account tenant id"))
 	}
 
-	if customer.Name == "" {
-		return nil, altshiftErrors.NewWithTrace(empty_error.New("account customer name"))
+	if accountTenant.Name == "" {
+		return nil, altshiftErrors.NewWithTrace(empty_error.New("account tenant name"))
 	}
 
-	return &Tenant{Id: customer.Id, Name: customer.Name}, nil
+	return &Tenant{Id: accountTenant.Id, Name: accountTenant.Name}, nil
 }

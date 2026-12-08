@@ -54,7 +54,7 @@ type Processor struct {
 	Authorizer *authorizer_request_parser.Parser
 	Db         *sql.DB
 	// Tenant is the tenant every account is taken to be of, where the service fixes one; nil takes
-	// each account's customer.
+	// each account's tenant.
 	Tenant *tenant.Tenant
 
 	selectAuthentication func(ctx context.Context, id string, database *sql.DB) (*authenticationPkg.Authentication, error)

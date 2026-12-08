@@ -12,9 +12,9 @@ import (
 	databaseErrors "github.com/altshiftab/authentication_go/pkg/database/errors"
 	accountPkg "github.com/altshiftab/authentication_go/pkg/database/types/account"
 	authenticationPkg "github.com/altshiftab/authentication_go/pkg/database/types/authentication"
-	"github.com/altshiftab/authentication_go/pkg/database/types/customer"
 	"github.com/altshiftab/authentication_go/pkg/database/types/dbsc_challenge"
 	"github.com/altshiftab/authentication_go/pkg/database/types/oauth_flow"
+	"github.com/altshiftab/authentication_go/pkg/database/types/tenant"
 	"github.com/altshiftab/utils_go/pkg/database/sql/postgres"
 	altshiftErrors "github.com/altshiftab/utils_go/pkg/errors"
 	"github.com/altshiftab/utils_go/pkg/errors/types/empty_error"
@@ -33,7 +33,7 @@ const (
 	// A query of its own, so that a service that does not record the details names no column its
 	// schema may not have.
 	authenticationInsertWithDetailsQuery = `INSERT INTO authentication (account, created_at, expires_at, id_token_hash, ip_address, ip_address_country, ip_address_city, user_agent, email_address, method_references) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id;`
-	authenticationSelectRefreshQuery     = `SELECT au.ended, au.expires_at, au.created_at, au.dbsc_public_key, au.session_expires_at, a.id, a.email_address, a.locked, c.id, c.name, COALESCE(a.roles, '{}'::text[]) AS roles FROM authentication au JOIN account a ON a.id = au.account LEFT JOIN customer c ON c.id = a.customer WHERE au.id = $1;`
+	authenticationSelectRefreshQuery     = `SELECT au.ended, au.expires_at, au.created_at, au.dbsc_public_key, au.session_expires_at, a.id, a.email_address, a.locked, t.id, t.name, COALESCE(a.roles, '{}'::text[]) AS roles FROM authentication au JOIN account a ON a.id = au.account LEFT JOIN tenant t ON t.id = a.customer WHERE au.id = $1;`
 	// The key is written only where none is: a session bound to one device is never moved to another.
 	authenticationUpdateWithDbscPublicKeyQuery       = `UPDATE authentication SET dbsc_public_key = $1 WHERE id = $2 AND dbsc_public_key IS NULL;`
 	authenticationSelectDbscPublicKeyRegisteredQuery = `SELECT dbsc_public_key IS NOT NULL FROM authentication WHERE id = $1;`
@@ -240,20 +240,20 @@ func SelectRefreshAuthentication(ctx context.Context, id string, database *sql.D
 	var accountId string
 	var emailAddress string
 	var locked bool
-	var customerId sql.NullString
-	var customerName sql.NullString
+	var tenantId sql.NullString
+	var tenantName sql.NullString
 	var roles []string
 	if err := row.Scan(
 		&ended, &expiresAt, &createdAt, &dbscPublicKey, &sessionExpiresAt,
-		&accountId, &emailAddress, &locked, &customerId, &customerName,
+		&accountId, &emailAddress, &locked, &tenantId, &tenantName,
 		postgres.TextArrayScanner{Target: &roles},
 	); err != nil {
 		return nil, altshiftErrors.NewWithTrace(fmt.Errorf("sql row scan: %w", err))
 	}
 
 	account := &accountPkg.Account{Id: accountId, EmailAddress: emailAddress, Locked: locked, Roles: roles}
-	if customerId.Valid {
-		account.Customer = &customer.Customer{Id: customerId.String, Name: customerName.String}
+	if tenantId.Valid {
+		account.Tenant = &tenant.Tenant{Id: tenantId.String, Name: tenantName.String}
 	}
 
 	authentication := &authenticationPkg.Authentication{
@@ -284,29 +284,29 @@ func SelectEmailAddressAccount(ctx context.Context, emailAddress string, databas
 	}
 
 	var (
-		accountId    string
-		locked       bool
-		customerId   sql.NullString
-		customerName sql.NullString
-		roles        []string
+		accountId  string
+		locked     bool
+		tenantId   sql.NullString
+		tenantName sql.NullString
+		roles      []string
 	)
 
 	row := database.QueryRowContext(
 		ctx,
-		`SELECT a.id, a.locked, c.id, c.name, COALESCE(a.roles, '{}'::text[]) AS roles FROM account a LEFT JOIN customer c ON c.id = a.customer WHERE a.email_address = $1;`,
+		`SELECT a.id, a.locked, t.id, t.name, COALESCE(a.roles, '{}'::text[]) AS roles FROM account a LEFT JOIN tenant t ON t.id = a.customer WHERE a.email_address = $1;`,
 		emailAddress,
 	)
 	if row == nil {
 		return nil, altshiftErrors.NewWithTrace(nil_error.New("sql row"))
 	}
 
-	if err := row.Scan(&accountId, &locked, &customerId, &customerName, postgres.TextArrayScanner{Target: &roles}); err != nil {
+	if err := row.Scan(&accountId, &locked, &tenantId, &tenantName, postgres.TextArrayScanner{Target: &roles}); err != nil {
 		return nil, altshiftErrors.NewWithTrace(fmt.Errorf("sql row scan: %w", err))
 	}
 
 	account := &accountPkg.Account{Id: accountId, EmailAddress: emailAddress, Locked: locked, Roles: roles}
-	if customerId.Valid {
-		account.Customer = &customer.Customer{Id: customerId.String, Name: customerName.String}
+	if tenantId.Valid {
+		account.Tenant = &tenant.Tenant{Id: tenantId.String, Name: tenantName.String}
 	}
 
 	return account, nil

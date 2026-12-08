@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	accountPkg "github.com/altshiftab/authentication_go/pkg/database/types/account"
-	"github.com/altshiftab/authentication_go/pkg/database/types/customer"
+	databaseTenant "github.com/altshiftab/authentication_go/pkg/database/types/tenant"
 )
 
 func TestNew(t *testing.T) {
@@ -82,35 +82,35 @@ func TestOf(t *testing.T) {
 		wantErr bool
 	}{
 		{
-			name:    "the account's customer",
-			account: &accountPkg.Account{Customer: &customer.Customer{Id: "cust-id", Name: "Customer"}},
-			want:    &Tenant{Id: "cust-id", Name: "Customer"},
+			name:    "the account's tenant",
+			account: &accountPkg.Account{Tenant: &databaseTenant.Tenant{Id: "cust-id", Name: "Tenant"}},
+			want:    &Tenant{Id: "cust-id", Name: "Tenant"},
 		},
 		{
-			name:    "no customer and no fixed tenant",
+			name:    "no tenant and no fixed tenant",
 			account: &accountPkg.Account{},
 			want:    nil,
 		},
 		{
-			name:    "the fixed tenant for an account of no customer",
+			name:    "the fixed tenant for an account of no tenant",
 			fixed:   fixed,
 			account: &accountPkg.Account{},
 			want:    fixed,
 		},
 		{
-			name:    "the fixed tenant over the account's customer",
+			name:    "the fixed tenant over the account's tenant",
 			fixed:   fixed,
-			account: &accountPkg.Account{Customer: &customer.Customer{Id: "cust-id", Name: "Customer"}},
+			account: &accountPkg.Account{Tenant: &databaseTenant.Tenant{Id: "cust-id", Name: "Tenant"}},
 			want:    fixed,
 		},
 		{
-			name:    "a customer of no id",
-			account: &accountPkg.Account{Customer: &customer.Customer{Name: "Customer"}},
+			name:    "a tenant of no id",
+			account: &accountPkg.Account{Tenant: &databaseTenant.Tenant{Name: "Tenant"}},
 			wantErr: true,
 		},
 		{
-			name:    "a customer of no name",
-			account: &accountPkg.Account{Customer: &customer.Customer{Id: "cust-id"}},
+			name:    "a tenant of no name",
+			account: &accountPkg.Account{Tenant: &databaseTenant.Tenant{Id: "cust-id"}},
 			wantErr: true,
 		},
 		{

@@ -13,7 +13,7 @@ import (
 
 	accountPkg "github.com/altshiftab/authentication_go/pkg/database/types/account"
 	authenticationPkg "github.com/altshiftab/authentication_go/pkg/database/types/authentication"
-	"github.com/altshiftab/authentication_go/pkg/database/types/customer"
+	"github.com/altshiftab/authentication_go/pkg/database/types/tenant"
 	"github.com/altshiftab/authentication_go/pkg/session/types/active_session_processor/active_session_processor_config"
 	"github.com/altshiftab/authentication_go/pkg/session/types/authorizer_request_parser"
 	"github.com/altshiftab/authentication_go/pkg/session/types/authorizer_request_parser/authorizer_request_parser_config"
@@ -83,9 +83,9 @@ func makeAuthentication() *authenticationPkg.Authentication {
 		Id:        authenticationId,
 		ExpiresAt: new(time.Now().Add(time.Hour)),
 		Account: &accountPkg.Account{
-			Id:       accountId,
-			Roles:    []string{adminRole},
-			Customer: &customer.Customer{Id: tenantId, Name: tenantName},
+			Id:     accountId,
+			Roles:  []string{adminRole},
+			Tenant: &tenant.Tenant{Id: tenantId, Name: tenantName},
 		},
 	}
 }
@@ -212,7 +212,7 @@ func TestProcessor_Process(t *testing.T) {
 			name: "roles and tenant are taken from the account",
 			authentication: func(authentication *authenticationPkg.Authentication) {
 				authentication.Account.Roles = []string{otherRole, adminRole}
-				authentication.Account.Customer = &customer.Customer{Id: "new-tenant-id", Name: "new-tenant-name"}
+				authentication.Account.Tenant = &tenant.Tenant{Id: "new-tenant-id", Name: "new-tenant-name"}
 			},
 			wantPass:   true,
 			wantRoles:  []string{otherRole, adminRole},
@@ -259,25 +259,25 @@ func TestProcessor_Process(t *testing.T) {
 			name:       "tenant changed",
 			authorizer: tenantAuthorizer,
 			authentication: func(authentication *authenticationPkg.Authentication) {
-				authentication.Account.Customer = &customer.Customer{Id: "other-tenant-id", Name: "other"}
+				authentication.Account.Tenant = &tenant.Tenant{Id: "other-tenant-id", Name: "other"}
 			},
 			wantStatus: http.StatusForbidden,
 		},
 		{
-			// A login serving one tenant alone: its accounts carry no customer, and the tenant it
+			// A login serving one tenant alone: its accounts carry no tenant, and the tenant it
 			// is configured with is what its tenant-restricted authorizer is asked about.
-			name:       "a fixed tenant for an account of no customer",
+			name:       "a fixed tenant for an account of no tenant",
 			authorizer: fixedTenantAuthorizer,
 			options:    withFixedTenant,
 			authentication: func(authentication *authenticationPkg.Authentication) {
-				authentication.Account.Customer = nil
+				authentication.Account.Tenant = nil
 			},
 			wantPass:   true,
 			wantRoles:  []string{adminRole},
 			wantTenant: fixedTenantId,
 		},
 		{
-			name:       "a fixed tenant over the account's customer",
+			name:       "a fixed tenant over the account's tenant",
 			options:    withFixedTenant,
 			wantPass:   true,
 			wantRoles:  []string{adminRole},
@@ -286,10 +286,10 @@ func TestProcessor_Process(t *testing.T) {
 		{
 			// Without the fixed tenant, the same account has none, which the authorizer refuses:
 			// what the processor of a tenant login would do if it were not given the tenant.
-			name:       "no fixed tenant for an account of no customer",
+			name:       "no fixed tenant for an account of no tenant",
 			authorizer: fixedTenantAuthorizer,
 			authentication: func(authentication *authenticationPkg.Authentication) {
-				authentication.Account.Customer = nil
+				authentication.Account.Tenant = nil
 			},
 			wantStatus: http.StatusForbidden,
 		},
@@ -297,7 +297,7 @@ func TestProcessor_Process(t *testing.T) {
 			name:       "tenant removed",
 			authorizer: tenantAuthorizer,
 			authentication: func(authentication *authenticationPkg.Authentication) {
-				authentication.Account.Customer = nil
+				authentication.Account.Tenant = nil
 			},
 			wantStatus: http.StatusForbidden,
 		},

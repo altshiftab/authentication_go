@@ -69,7 +69,7 @@ type Manager struct {
 	// rather than clear every cookie of the site; see session_manager_config.WithClearOwnCookie.
 	ClearOwnCookie bool
 	// Tenant is the tenant every session is minted for, where the service fixes one; nil takes each
-	// account's customer.
+	// account's tenant.
 	Tenant *tenant.Tenant
 	// RecordAuthenticationDetails records the details of each sign-in with its authentication; see
 	// session_manager_config.WithRecordAuthenticationDetails.

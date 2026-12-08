@@ -9,7 +9,7 @@ import (
 )
 
 // DefaultSelectAuthentication is the refresh's own read: the authentication joined to its account
-// and customer, which is everything the check needs in one round trip.
+// and tenant, which is everything the check needs in one round trip.
 var DefaultSelectAuthentication = database.SelectRefreshAuthentication
 
 type Config struct {
@@ -41,7 +41,7 @@ func WithSelectAuthentication(selectAuthentication func(ctx context.Context, id 
 }
 
 // WithTenant fixes the tenant the token passed on carries, and the authorizer's tenant question is
-// asked of, whatever customer the account has: the processor of a login serving one tenant alone,
+// asked of, whatever tenant the account has: the processor of a login serving one tenant alone,
 // configured as its session manager is. active_session_processor.New refuses an id or a name left
 // empty, and an id with a colon in it.
 func WithTenant(id string, name string) Option {

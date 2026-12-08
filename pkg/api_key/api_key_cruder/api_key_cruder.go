@@ -25,7 +25,7 @@ import (
 	apiKeyTypes "github.com/altshiftab/authentication_go/pkg/api_key/types"
 	accountPkg "github.com/altshiftab/authentication_go/pkg/database/types/account"
 	authenticationPkg "github.com/altshiftab/authentication_go/pkg/database/types/authentication"
-	customerPkg "github.com/altshiftab/authentication_go/pkg/database/types/customer"
+	tenantPkg "github.com/altshiftab/authentication_go/pkg/database/types/tenant"
 	altshiftContext "github.com/altshiftab/utils_go/pkg/context"
 	"github.com/altshiftab/utils_go/pkg/database/sql/postgres"
 	altshiftErrors "github.com/altshiftab/utils_go/pkg/errors"
@@ -582,8 +582,8 @@ func insertAuthenticationForKey(
 func selectAccount(ctx context.Context, transaction *sql.Tx, accountId string) (*accountPkg.Account, error) {
 	row := transaction.QueryRowContext(
 		ctx,
-		`SELECT a.id, a.email_address, a.locked, c.id, c.name, COALESCE(a.roles, '{}'::text[])
-		 FROM account a LEFT JOIN customer c ON c.id = a.customer
+		`SELECT a.id, a.email_address, a.locked, t.id, t.name, COALESCE(a.roles, '{}'::text[])
+		 FROM account a LEFT JOIN tenant t ON t.id = a.customer
 		 WHERE a.id = $1;`,
 		accountId,
 	)
@@ -592,16 +592,16 @@ func selectAccount(ctx context.Context, transaction *sql.Tx, accountId string) (
 	}
 
 	var account accountPkg.Account
-	var customerId sql.NullString
-	var customerName sql.NullString
+	var tenantId sql.NullString
+	var tenantName sql.NullString
 	var roles []string
 
 	err := row.Scan(
 		&account.Id,
 		&account.EmailAddress,
 		&account.Locked,
-		&customerId,
-		&customerName,
+		&tenantId,
+		&tenantName,
 		postgres.TextArrayScanner{Target: &roles},
 	)
 	if err != nil {
@@ -609,8 +609,8 @@ func selectAccount(ctx context.Context, transaction *sql.Tx, accountId string) (
 	}
 
 	account.Roles = roles
-	if customerId.Valid {
-		account.Customer = &customerPkg.Customer{Id: customerId.String, Name: customerName.String}
+	if tenantId.Valid {
+		account.Tenant = &tenantPkg.Tenant{Id: tenantId.String, Name: tenantName.String}
 	}
 
 	return &account, nil
