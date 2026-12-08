@@ -272,7 +272,9 @@ func TestStore_AccountlessExpiredCleared(t *testing.T) {
 			Identity: &oauth.Identity{EmailAddress: "member@example.com", MethodReferences: []string{"otp"}, AuthenticatedAt: time.Now()},
 		}
 	}
-	remaining := func(codeHash []byte) int {
+	// remaining counts under the case's own test, which a failure stops, never the parent's.
+	remaining := func(t *testing.T, codeHash []byte) int {
+		t.Helper()
 		var count int
 		if err := db.QueryRowContext(t.Context(), `SELECT count(*) FROM oauth_accountless_authorization_code WHERE code_hash = $1;`, codeHash).Scan(&count); err != nil {
 			t.Fatalf("count: %v", err)
@@ -308,13 +310,13 @@ func TestStore_AccountlessExpiredCleared(t *testing.T) {
 			if err := store.InsertAuthorizationCode(t.Context(), expiredHash, newCode(time.Now().Add(-time.Second))); err != nil {
 				t.Fatalf("%s: insert expired: %v", testCase.name, err)
 			}
-			if remaining(expiredHash) != 1 {
+			if remaining(t, expiredHash) != 1 {
 				t.Fatalf("%s: the expired code was not kept to begin with", testCase.name)
 			}
 			if err := testCase.next(t); err != nil {
 				t.Fatalf("%s: %v", testCase.name, err)
 			}
-			if count := remaining(expiredHash); count != 0 {
+			if count := remaining(t, expiredHash); count != 0 {
 				t.Errorf("%s: the expired code is still kept", testCase.name)
 			}
 		})
