@@ -47,7 +47,9 @@ var problemHtmlTemplate = template.Must(template.New("problem").Parse(`<!DOCTYPE
 </html>
 `))
 
-type problemHtmlData struct {
+// PageData is what a page rendering a problem is executed with: the problem's title and detail, and
+// where the link back leads and what it says, BackUrl empty for none.
+type PageData struct {
 	Title     string
 	Detail    string
 	BackUrl   string
@@ -63,6 +65,17 @@ type problemHtmlData struct {
 // Wire it onto a problem endpoint with
 // problem_detail_endpoint_config.WithProblemDetailConverter.
 func HtmlConverter(backUrl, label string) response_error.ProblemDetailConverterFunction {
+	return PageConverter(problemHtmlTemplate, backUrl, label)
+}
+
+// PageConverter is HtmlConverter rendering page instead of its own bare one: a service's styled
+// document, executed with PageData. What it is given is executed as it is, so an html/template is
+// what escapes the problem's text into it, and a page that cannot be executed is a server error
+// rather than a half-written document. A nil page is HtmlConverter's.
+func PageConverter(page *template.Template, backUrl, label string) response_error.ProblemDetailConverterFunction {
+	if page == nil {
+		page = problemHtmlTemplate
+	}
 	if label == "" {
 		label = DefaultBackLabel
 	}
@@ -75,11 +88,11 @@ func HtmlConverter(backUrl, label string) response_error.ProblemDetailConverterF
 		if negotiation != nil && negotiation.Accept != nil {
 			match := altshiftHttpUtils.GetMatchingAccept(negotiation.Accept.GetPriorityOrderedEncodings(), htmlMediaRanges)
 			if match != nil && match.GetFullType(true) == "text/html" {
-				data := problemHtmlData{Title: detail.Title, Detail: detail.Detail, BackUrl: backUrl, BackLabel: label}
+				data := PageData{Title: detail.Title, Detail: detail.Detail, BackUrl: backUrl, BackLabel: label}
 
 				var buffer bytes.Buffer
-				if err := problemHtmlTemplate.Execute(&buffer, data); err != nil {
-					return nil, "", altshiftErrors.NewWithTrace(fmt.Errorf("problem html template execute: %w", err))
+				if err := page.Execute(&buffer, data); err != nil {
+					return nil, "", altshiftErrors.NewWithTrace(fmt.Errorf("problem page execute: %w", err), page.Name())
 				}
 
 				return buffer.Bytes(), "text/html; charset=utf-8", nil

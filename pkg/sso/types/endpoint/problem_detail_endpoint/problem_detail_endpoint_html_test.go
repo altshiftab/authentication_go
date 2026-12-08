@@ -1,7 +1,9 @@
 package problem_detail_endpoint
 
 import (
+	"html/template"
 	"io"
+	"net/http"
 	"strings"
 	"testing"
 
@@ -121,5 +123,107 @@ func TestPlainConverterOptOut(t *testing.T) {
 
 	if got := response.Header.Get("Content-Type"); got != "application/problem+json" {
 		t.Errorf("Content-Type = %q, want %q (opted out of HTML)", got, "application/problem+json")
+	}
+}
+
+// A page of the service's own is rendered with the problem written into it, escaped, where a browser
+// asks; a program is answered with the problem itself; and a page that cannot be executed is not sent
+// half-written.
+func TestPageConverter(t *testing.T) {
+	t.Parallel()
+
+	const backUrl = "https://login.example.com"
+	styledPage := template.Must(template.New("styled").Parse(
+		`<main class="styled"><h1>{{.Title}}</h1><p>{{.Detail}}</p><a href="{{.BackUrl}}">{{.BackLabel}}</a></main>`,
+	))
+	brokenPage := template.Must(template.New("broken").Parse(`<main>{{.Missing}}</main>`))
+	const scriptDetail = `<script>alert("detail")</script>`
+
+	testCases := []struct {
+		name            string
+		page            *template.Template
+		label           string
+		accept          string
+		wantStatus      int
+		wantContentType string
+		wantBody        []string
+		wantNotInBody   []string
+	}{
+		{
+			name:            "a browser is shown the page, the problem escaped into it",
+			page:            styledPage,
+			label:           "Back",
+			accept:          "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+			wantStatus:      testStatus,
+			wantContentType: "text/html; charset=utf-8",
+			wantBody: []string{
+				`<main class="styled"><h1>` + testTitle + `</h1>`,
+				"&lt;script&gt;alert(&#34;detail&#34;)&lt;/script&gt;",
+				`<a href="` + backUrl + `">Back</a>`,
+			},
+			wantNotInBody: []string{scriptDetail},
+		},
+		{
+			name:            "a program is answered with the problem",
+			page:            styledPage,
+			accept:          "application/problem+json",
+			wantStatus:      testStatus,
+			wantContentType: "application/problem+json",
+			wantBody:        []string{`"title":"` + testTitle + `"`},
+			wantNotInBody:   []string{"styled"},
+		},
+		{
+			name:            "no page is the bare one, with the default label",
+			accept:          "text/html",
+			wantStatus:      testStatus,
+			wantContentType: "text/html; charset=utf-8",
+			wantBody:        []string{"<h1>" + testTitle + "</h1>", DefaultBackLabel},
+		},
+		{
+			name:          "a page that cannot be executed is not sent",
+			page:          brokenPage,
+			accept:        "text/html",
+			wantStatus:    http.StatusInternalServerError,
+			wantNotInBody: []string{"<main>"},
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			server := newTestEndpoint(
+				t,
+				problem_detail_endpoint_config.WithDetail(scriptDetail),
+				problem_detail_endpoint_config.WithProblemDetailConverter(PageConverter(testCase.page, backUrl, testCase.label)),
+			)
+
+			response := get(t, server.URL, testCase.accept)
+			defer func() { _ = response.Body.Close() }()
+
+			if response.StatusCode != testCase.wantStatus {
+				t.Errorf("status = %d, want %d", response.StatusCode, testCase.wantStatus)
+			}
+			if testCase.wantContentType != "" {
+				if got := response.Header.Get("Content-Type"); got != testCase.wantContentType {
+					t.Errorf("Content-Type = %q, want %q", got, testCase.wantContentType)
+				}
+			}
+
+			body, err := io.ReadAll(response.Body)
+			if err != nil {
+				t.Fatalf("read body: %v", err)
+			}
+			for _, want := range testCase.wantBody {
+				if !strings.Contains(string(body), want) {
+					t.Errorf("body missing %q:\n%s", want, body)
+				}
+			}
+			for _, unwanted := range testCase.wantNotInBody {
+				if strings.Contains(string(body), unwanted) {
+					t.Errorf("body holds %q:\n%s", unwanted, body)
+				}
+			}
+		})
 	}
 }
