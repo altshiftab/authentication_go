@@ -251,7 +251,8 @@ func (e *Endpoint[T]) Initialize(
 		}
 	}
 
-	e.Handler = func(request *http.Request, body []byte) (*muxResponse.Response, *response_error.ResponseError) {
+	// handle answers a callback, setting spent once it has popped the flow the cookie named.
+	handle := func(request *http.Request, spent *bool) (*muxResponse.Response, *response_error.ResponseError) {
 		ctx := request.Context()
 
 		urlInput, responseError := muxUtils.GetServerNonZeroParsedRequestUrl[*UrlInput](ctx)
@@ -259,15 +260,7 @@ func (e *Endpoint[T]) Initialize(
 			return nil, responseError
 		}
 
-		clearedCallbackCookie := http.Cookie{
-			Name:     e.CallbackCookieName,
-			Path:     e.Path,
-			Expires:  time.Unix(0, 0),
-			MaxAge:   -1,
-			Secure:   true,
-			HttpOnly: true,
-			SameSite: http.SameSiteLaxMode,
-		}
+		clearedCallbackCookie := e.clearedCallbackCookie()
 
 		// Every cookie of the name is tried, rather than the first. A deployment
 		// behind a front end that forwards only one cookie name -- Firebase
@@ -278,7 +271,7 @@ func (e *Endpoint[T]) Initialize(
 		// which of them arrives first is not a thing to depend on.
 		callbackCookies := request.CookiesNamed(e.CallbackCookieName)
 		if len(callbackCookies) == 0 {
-			return nil, e.refuseOrRestart(ctx, urlInput, db, &clearedCallbackCookie, &response_error.ResponseError{
+			return nil, e.refuseOrRestart(ctx, urlInput, db, clearedCallbackCookie, &response_error.ResponseError{
 				ProblemDetail: problem_detail.New(
 					http.StatusBadRequest,
 					problem_detail_config.WithDetail("No callback cookie."),
@@ -297,7 +290,7 @@ func (e *Endpoint[T]) Initialize(
 			}
 		}
 		if len(callbackCookieValues) == 0 {
-			return nil, e.refuseOrRestart(ctx, urlInput, db, &clearedCallbackCookie, &response_error.ResponseError{
+			return nil, e.refuseOrRestart(ctx, urlInput, db, clearedCallbackCookie, &response_error.ResponseError{
 				ClientError: altshiftErrors.NewWithTrace(empty_error.New("callback cookie value")),
 				ProblemDetail: problem_detail.New(
 					http.StatusBadRequest,
@@ -353,7 +346,7 @@ func (e *Endpoint[T]) Initialize(
 		if oauthFlow == nil {
 			// No sign-in is completed from here: the cookie is what binds the callback to the browser
 			// that began the flow, and the state in the URL is had by whoever holds the link.
-			return nil, e.refuseOrRestart(ctx, urlInput, db, &clearedCallbackCookie, &response_error.ResponseError{
+			return nil, e.refuseOrRestart(ctx, urlInput, db, clearedCallbackCookie, &response_error.ResponseError{
 				ClientError: altshiftErrors.NewWithTrace(
 					ssoErrors.ErrNoMatchingOauthFlow,
 					len(callbackCookieValues),
@@ -365,6 +358,8 @@ func (e *Endpoint[T]) Initialize(
 			})
 		}
 
+		*spent = true
+
 		oauthFlowExpiresAt := oauthFlow.ExpiresAt
 		if oauthFlowExpiresAt == nil {
 			return nil, &response_error.ResponseError{
@@ -375,7 +370,7 @@ func (e *Endpoint[T]) Initialize(
 		if oauthFlowExpiresAt.Before(time.Now()) {
 			// A provider error is an answer -- a decline, say -- that a restart would ask for again.
 			if e.loginUrl != nil && urlInput.Error == "" {
-				return nil, restartSignIn(e.loginUrl, oauthFlow.RedirectUrl, &clearedCallbackCookie)
+				return nil, restartSignIn(e.loginUrl, oauthFlow.RedirectUrl, clearedCallbackCookie)
 			}
 			return nil, &response_error.ResponseError{
 				ProblemDetail: problem_detail.New(
@@ -477,10 +472,7 @@ func (e *Endpoint[T]) Initialize(
 
 			return &muxResponse.Response{
 				StatusCode: http.StatusSeeOther,
-				Headers: []*muxResponse.HeaderEntry{
-					{Name: locationHeaderName, Value: redirectUrl},
-					{Name: setCookieHeaderName, Value: clearedCallbackCookie.String()},
-				},
+				Headers:    []*muxResponse.HeaderEntry{{Name: locationHeaderName, Value: redirectUrl}},
 			}, nil
 		}
 
@@ -719,6 +711,9 @@ func (e *Endpoint[T]) Initialize(
 
 		idTokenHash := sha256.Sum256([]byte(idToken))
 
+		// A refusal is answered as it is, with nothing of the flow's added: one that carries a Location
+		// of its own -- the hook's for an address with no account sending the browser on elsewhere --
+		// is a redirect there, and never to where the flow was going.
 		response, responseError := sessionManager.CreateSession(
 			session_manager.ContextWithReturnUrl(ctx, oauthFlow.RedirectUrl),
 			authentication_method.Sso,
@@ -743,13 +738,23 @@ func (e *Endpoint[T]) Initialize(
 				Name:  locationHeaderName,
 				Value: oauthFlow.RedirectUrl,
 			},
-			&muxResponse.HeaderEntry{
-				Name:  setCookieHeaderName,
-				Value: clearedCallbackCookie.String(),
-			},
 		)
 
 		return response, nil
+	}
+
+	e.Handler = func(request *http.Request, _ []byte) (*muxResponse.Response, *response_error.ResponseError) {
+		var spent bool
+		response, responseError := handle(request, &spent)
+		if !spent {
+			return response, responseError
+		}
+
+		// Popped, the flow is spent, and the cookie that named it names nothing: every answer from
+		// then on clears it, a refusal as well as a sign-in. That includes a refusal that sends the
+		// browser on elsewhere, as one from the session manager's hook for an address with no account
+		// may (see session_manager_config.UnknownAddressSignIn), which leaves the callback behind.
+		return withClearedCookie(response, responseError, e.clearedCallbackCookie())
 	}
 
 	e.Initialized = true
@@ -834,6 +839,53 @@ func restartSignIn(loginUrl *url.URL, redirectUrl string, clearedCallbackCookie 
 			{Name: setCookieHeaderName, Value: clearedCallbackCookie.String()},
 		},
 	}
+}
+
+// clearedCallbackCookie is the callback cookie expired, as a response sets it to clear it.
+func (e *Endpoint[T]) clearedCallbackCookie() *http.Cookie {
+	return &http.Cookie{
+		Name:     e.CallbackCookieName,
+		Path:     e.Path,
+		Expires:  time.Unix(0, 0),
+		MaxAge:   -1,
+		Secure:   true,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+	}
+}
+
+// withClearedCookie is the answer with the cleared callback cookie among its headers: the refusal
+// where there is one, which the mux answers in place of the response, and the response otherwise. One
+// that sets it already is left as it is. The refusal's headers are copied rather than appended to,
+// since they may be shared by whatever made it.
+func withClearedCookie(
+	response *muxResponse.Response,
+	responseError *response_error.ResponseError,
+	clearedCallbackCookie *http.Cookie,
+) (*muxResponse.Response, *response_error.ResponseError) {
+	if clearedCallbackCookie == nil {
+		return response, responseError
+	}
+
+	header := &muxResponse.HeaderEntry{Name: setCookieHeaderName, Value: clearedCallbackCookie.String()}
+	sets := func(headers []*muxResponse.HeaderEntry) bool {
+		return slices.ContainsFunc(headers, func(entry *muxResponse.HeaderEntry) bool {
+			return entry != nil && strings.EqualFold(entry.Name, header.Name) && entry.Value == header.Value
+		})
+	}
+
+	switch {
+	case responseError != nil:
+		if !sets(responseError.Headers) {
+			responseError.Headers = append(slices.Clip(responseError.Headers), header)
+		}
+	case response != nil:
+		if !sets(response.Headers) {
+			response.Headers = append(response.Headers, header)
+		}
+	}
+
+	return response, responseError
 }
 
 // checkNonce holds the ID token's nonce to the one the flow's authorization request carried, which

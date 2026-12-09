@@ -15,6 +15,7 @@ import (
 	"github.com/altshiftab/authentication_go/pkg/database/types/oauth_flow"
 	"github.com/altshiftab/authentication_go/pkg/session/types/authentication_method"
 	"github.com/altshiftab/authentication_go/pkg/session/types/session_manager"
+	"github.com/altshiftab/authentication_go/pkg/session/types/session_manager/session_manager_config"
 	ssoErrors "github.com/altshiftab/authentication_go/pkg/sso/errors"
 	"github.com/altshiftab/authentication_go/pkg/sso/errors/oauth_error"
 	testing2 "github.com/altshiftab/authentication_go/pkg/sso/testing"
@@ -22,7 +23,10 @@ import (
 	"github.com/altshiftab/utils_go/pkg/errors/types/empty_error"
 	muxPkg "github.com/altshiftab/utils_go/pkg/http/mux"
 	muxTesting "github.com/altshiftab/utils_go/pkg/http/mux/testing"
+	muxResponse "github.com/altshiftab/utils_go/pkg/http/mux/types/response"
+	"github.com/altshiftab/utils_go/pkg/http/mux/types/response_error"
 	"github.com/altshiftab/utils_go/pkg/http/types/problem_detail"
+	"github.com/altshiftab/utils_go/pkg/http/types/problem_detail/problem_detail_config"
 	"github.com/altshiftab/utils_go/pkg/json/jose/jwt/types/authenticator"
 	altshiftOauth2Config "github.com/altshiftab/utils_go/pkg/oauth2/types/config"
 )
@@ -897,6 +901,85 @@ func TestEndpoint_RecordsProviderMethods(t *testing.T) {
 	}
 }
 
+// errSentOn is a hook's refusal of an address it sends on elsewhere.
+var errSentOn = errors.New("sent on elsewhere")
+
+// A sign-in the session manager's hook refuses for an address with no account is answered with the
+// refusal, never sent where the flow was going: a refusal with a Location of its own is a redirect
+// there, through the mux, and one without is the problem it is. Either clears the callback cookie,
+// the flow being spent.
+func TestEndpoint_UnknownAddressRefusal(t *testing.T) {
+	t.Parallel()
+
+	const elsewhere = "https://elsewhere.example.test/?redirect=" + testing2.RedirectUrl
+	const notAMember = "Not a member."
+
+	clearedCallbackCookie := (&http.Cookie{
+		Name:     callback_endpoint_config.DefaultCallbackCookieName,
+		Path:     defaultPath,
+		Expires:  time.Unix(0, 0),
+		MaxAge:   -1,
+		Secure:   true,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+	}).String()
+
+	testCases := []struct {
+		name    string
+		refusal func() *response_error.ResponseError
+		args    *muxTesting.Args
+	}{
+		{
+			name: "a refusal that sends the browser on",
+			refusal: func() *response_error.ResponseError {
+				return &response_error.ResponseError{
+					ClientError:   errSentOn,
+					ProblemDetail: problem_detail.New(http.StatusForbidden),
+					Headers:       []*muxResponse.HeaderEntry{{Name: "Location", Value: elsewhere}},
+				}
+			},
+			args: &muxTesting.Args{
+				ExpectedStatusCode: http.StatusSeeOther,
+				ExpectedHeaders:    [][2]string{{"Location", elsewhere}, {"Set-Cookie", clearedCallbackCookie}},
+				ExpectedBody:       []byte(muxTesting.ExpectedBodyNonEmpty),
+			},
+		},
+		{
+			name: "a refusal",
+			refusal: func() *response_error.ResponseError {
+				return &response_error.ResponseError{
+					ClientError:   errSentOn,
+					ProblemDetail: problem_detail.New(http.StatusForbidden, problem_detail_config.WithDetail(notAMember)),
+				}
+			},
+			args: &muxTesting.Args{
+				ExpectedStatusCode:        http.StatusForbidden,
+				ExpectedHeaders:           [][2]string{{"Set-Cookie", clearedCallbackCookie}},
+				ExpectedHeadersNotPresent: []string{"Location"},
+				ExpectedProblemDetail:     &problem_detail.Detail{Detail: notAMember},
+			},
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			manager, err := testing2.NewUnknownAddressManager(
+				sessionManager,
+				func(context.Context, *session_manager_config.SignIn) (*muxResponse.Response, *response_error.ResponseError) {
+					return nil, testCase.refusal()
+				},
+			)
+			if err != nil {
+				t.Fatalf("%s: new unknown address manager: %v", testCase.name, err)
+			}
+
+			runSignInThrough[*testing2.ProviderClaims](t, manager, oauthConfig, testing2.CodeVerifier, testing2.OauthCode, testCase.args)
+		})
+	}
+}
+
 // A sign-in by an address with no account, answered by the service rather than refused, is handed the
 // address the flow sends the user back to, and the response is sent on there as a session's is.
 func TestEndpoint_UnknownAddressSignIn(t *testing.T) {
@@ -941,6 +1024,98 @@ func TestEndpoint_UnknownAddressSignIn(t *testing.T) {
 			if signIn.Method != authentication_method.Sso || signIn.EmailAddress != testing2.EmailAddress || signIn.ReturnUrl != testing2.RedirectUrl ||
 				len(signIn.IdTokenHash) == 0 || !slices.Equal(signIn.MethodReferences, testCase.wantMethods) {
 				t.Errorf("%s: handed %+v", testCase.name, signIn)
+			}
+		})
+	}
+}
+
+// The cleared cookie goes on the refusal where there is one, which is what the mux answers, and on
+// the response otherwise; once, and without writing into a refusal's headers in place.
+func TestWithClearedCookie(t *testing.T) {
+	t.Parallel()
+
+	cleared := &http.Cookie{Name: "callback_id", Path: defaultPath, MaxAge: -1, Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode}
+	clearing := &muxResponse.HeaderEntry{Name: setCookieHeaderName, Value: cleared.String()}
+	location := &muxResponse.HeaderEntry{Name: locationHeaderName, Value: "https://elsewhere.example.test/"}
+
+	// Headers with room to spare, as a hook keeping them for every refusal could hand over.
+	shared := make([]*muxResponse.HeaderEntry, 1, 4)
+	shared[0] = location
+
+	testCases := []struct {
+		name                string
+		response            *muxResponse.Response
+		responseError       *response_error.ResponseError
+		cleared             *http.Cookie
+		wantResponseHeaders []*muxResponse.HeaderEntry
+		wantErrorHeaders    []*muxResponse.HeaderEntry
+	}{
+		{name: "neither", cleared: cleared},
+		{
+			name:                "a response",
+			response:            &muxResponse.Response{Headers: []*muxResponse.HeaderEntry{location}},
+			cleared:             cleared,
+			wantResponseHeaders: []*muxResponse.HeaderEntry{location, clearing},
+		},
+		{
+			name:                "a response clearing it already",
+			response:            &muxResponse.Response{Headers: []*muxResponse.HeaderEntry{clearing}},
+			cleared:             cleared,
+			wantResponseHeaders: []*muxResponse.HeaderEntry{clearing},
+		},
+		{
+			name:             "a refusal",
+			responseError:    &response_error.ResponseError{Headers: shared},
+			cleared:          cleared,
+			wantErrorHeaders: []*muxResponse.HeaderEntry{location, clearing},
+		},
+		{
+			name:             "a refusal clearing it already",
+			responseError:    &response_error.ResponseError{Headers: []*muxResponse.HeaderEntry{nil, clearing}},
+			cleared:          cleared,
+			wantErrorHeaders: []*muxResponse.HeaderEntry{nil, clearing},
+		},
+		{
+			name:                "a refusal beside a response",
+			response:            &muxResponse.Response{},
+			responseError:       &response_error.ResponseError{},
+			cleared:             cleared,
+			wantResponseHeaders: nil,
+			wantErrorHeaders:    []*muxResponse.HeaderEntry{clearing},
+		},
+		{
+			name:                "no cookie to clear",
+			response:            &muxResponse.Response{Headers: []*muxResponse.HeaderEntry{location}},
+			wantResponseHeaders: []*muxResponse.HeaderEntry{location},
+		},
+	}
+
+	// Checked once every case has run: the cases run in parallel, after this function returns.
+	t.Cleanup(func() {
+		if spare := shared[:2]; spare[1] != nil {
+			t.Errorf("the shared headers were written into: %v", spare)
+		}
+	})
+
+	sameHeaders := func(got []*muxResponse.HeaderEntry, want []*muxResponse.HeaderEntry) bool {
+		return slices.EqualFunc(got, want, func(a *muxResponse.HeaderEntry, b *muxResponse.HeaderEntry) bool {
+			return (a == nil && b == nil) || (a != nil && b != nil && *a == *b)
+		})
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			response, responseError := withClearedCookie(testCase.response, testCase.responseError, testCase.cleared)
+			if response != testCase.response || responseError != testCase.responseError {
+				t.Fatalf("%s: another answer returned", testCase.name)
+			}
+			if response != nil && !sameHeaders(response.Headers, testCase.wantResponseHeaders) {
+				t.Errorf("%s: response headers %v, want %v", testCase.name, response.Headers, testCase.wantResponseHeaders)
+			}
+			if responseError != nil && !sameHeaders(responseError.Headers, testCase.wantErrorHeaders) {
+				t.Errorf("%s: refusal headers %v, want %v", testCase.name, responseError.Headers, testCase.wantErrorHeaders)
 			}
 		})
 	}

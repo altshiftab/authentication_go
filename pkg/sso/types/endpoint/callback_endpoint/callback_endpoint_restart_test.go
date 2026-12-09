@@ -24,7 +24,8 @@ const testLoginPath = "/login"
 const restartDetail = "The OAuth flow has expired; the sign-in is restarted."
 
 // A browser that comes back from the provider after its flow expired is sent to sign in again,
-// bound where it was going; anything else that finds no flow is refused as before.
+// bound where it was going; anything else that finds no flow is refused as before. Whatever popped
+// the cookie's flow clears the cookie, a refusal as well as a restart.
 func TestEndpointRestart(t *testing.T) {
 	t.Parallel()
 
@@ -121,13 +122,14 @@ func TestEndpointRestart(t *testing.T) {
 		},
 		{
 			// Not widened: a live flow whose state differs is refused as before.
-			name:               "cookie names a live flow of another state",
-			cookieValues:       []string{testing2.OauthFlowId},
-			cookieFlow:         &oauth_flow.Flow{RedirectUrl: cookieFlowRedirectUrl, State: "other-state", ExpiresAt: live()},
-			expiredFlow:        &oauth_flow.Flow{RedirectUrl: testing2.RedirectUrl, ExpiresAt: expired()},
-			expectedStatusCode: http.StatusBadRequest,
-			expectedDetail:     "The OAuth flow state and url state do not match.",
-			expectedPops:       1,
+			name:                "cookie names a live flow of another state",
+			cookieValues:        []string{testing2.OauthFlowId},
+			cookieFlow:          &oauth_flow.Flow{RedirectUrl: cookieFlowRedirectUrl, State: "other-state", ExpiresAt: live()},
+			expiredFlow:         &oauth_flow.Flow{RedirectUrl: testing2.RedirectUrl, ExpiresAt: expired()},
+			expectedStatusCode:  http.StatusBadRequest,
+			expectedDetail:      "The OAuth flow state and url state do not match.",
+			expectedPops:        1,
+			expectCookieCleared: true,
 		},
 		{
 			name:               "state lookup fails",
@@ -162,13 +164,14 @@ func TestEndpointRestart(t *testing.T) {
 			expectedDetail:     "No callback cookie.",
 		},
 		{
-			name:               "provider error, cookie names an expired flow",
-			rawQuery:           "state=" + testing2.State + "&error=access_denied",
-			cookieValues:       []string{testing2.OauthFlowId},
-			cookieFlow:         &oauth_flow.Flow{RedirectUrl: cookieFlowRedirectUrl, State: testing2.State, ExpiresAt: expired()},
-			expectedStatusCode: http.StatusBadRequest,
-			expectedDetail:     "The OAuth flow has expired.",
-			expectedPops:       1,
+			name:                "provider error, cookie names an expired flow",
+			rawQuery:            "state=" + testing2.State + "&error=access_denied",
+			cookieValues:        []string{testing2.OauthFlowId},
+			cookieFlow:          &oauth_flow.Flow{RedirectUrl: cookieFlowRedirectUrl, State: testing2.State, ExpiresAt: expired()},
+			expectedStatusCode:  http.StatusBadRequest,
+			expectedDetail:      "The OAuth flow has expired.",
+			expectedPops:        1,
+			expectCookieCleared: true,
 		},
 		{
 			// Without a login path the callback does not know where to restart.
@@ -179,13 +182,14 @@ func TestEndpointRestart(t *testing.T) {
 			expectedDetail:     "No callback cookie.",
 		},
 		{
-			name:               "no login path, cookie names an expired flow",
-			noLoginPath:        true,
-			cookieValues:       []string{testing2.OauthFlowId},
-			cookieFlow:         &oauth_flow.Flow{RedirectUrl: cookieFlowRedirectUrl, State: testing2.State, ExpiresAt: expired()},
-			expectedStatusCode: http.StatusBadRequest,
-			expectedDetail:     "The OAuth flow has expired.",
-			expectedPops:       1,
+			name:                "no login path, cookie names an expired flow",
+			noLoginPath:         true,
+			cookieValues:        []string{testing2.OauthFlowId},
+			cookieFlow:          &oauth_flow.Flow{RedirectUrl: cookieFlowRedirectUrl, State: testing2.State, ExpiresAt: expired()},
+			expectedStatusCode:  http.StatusBadRequest,
+			expectedDetail:      "The OAuth flow has expired.",
+			expectedPops:        1,
+			expectCookieCleared: true,
 		},
 		{
 			// An empty state is never looked up.

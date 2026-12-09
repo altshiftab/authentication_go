@@ -89,14 +89,23 @@ type SignIn struct {
 	MethodReferences []string
 	// ReturnUrl is where the sign-in endpoint sends the user once it is answered, where the endpoint
 	// knows: the SSO callback and the magic link's validation do. The ID-token endpoint, whose page
-	// goes on by itself, does not, and it is empty.
+	// goes on by itself, knows only where it takes one (id_token_endpoint_config.WithReturnUrlDomain)
+	// and the page names one, and it is empty otherwise.
 	ReturnUrl string
 }
 
 // UnknownAddressSignIn answers a sign-in by an address with no account, in place of the refusal the
 // session manager gives it otherwise. Its response is the sign-in endpoint's, which adds where to
-// go next as it does to a session's; a refusal is the endpoint's refusal. A locked account is not
-// unknown, and never reaches it.
+// go next as it does to a session's. A locked account is not unknown, and never reaches it.
+//
+// A refusal is the endpoint's refusal, answered as it is, with nothing added of where the sign-in
+// was going. One that sends the browser on elsewhere -- a login that signs in only some of those
+// the address could be, sending the rest to the login that does -- is a refusal with a Location
+// header, which the mux answers with a 303 there. Its problem detail keeps an error status (403,
+// say): the mux takes a ResponseError for one only by that status, and a redirect status there is
+// an invalid response error, answered with a 500. A redirect moves a browser that navigated to the
+// endpoint, as it does to the SSO callback and the magic link's validation; the ID-token endpoint
+// is fetched by its page, which a redirect does not move.
 type UnknownAddressSignIn func(ctx context.Context, signIn *SignIn) (*muxResponse.Response, *response_error.ResponseError)
 
 type Option func(*Config)

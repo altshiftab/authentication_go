@@ -495,6 +495,37 @@ func NewUnknownAddressRecorder(base *session_manager.Manager) (*UnknownAddressRe
 	}
 
 	recorder := &UnknownAddressRecorder{}
+	manager, err := NewUnknownAddressManager(
+		base,
+		func(_ context.Context, signIn *session_manager_config.SignIn) (*muxRespnose.Response, *response_error.ResponseError) {
+			recorder.mutex.Lock()
+			recorder.recorded = append(recorder.recorded, signIn)
+			recorder.mutex.Unlock()
+
+			return &muxRespnose.Response{Headers: []*muxRespnose.HeaderEntry{{Name: UnknownAddressSignInHeader, Value: "answered"}}}, nil
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+	recorder.Manager = manager
+
+	return recorder, nil
+}
+
+// NewUnknownAddressManager is a manager with the signer, database, issuer and domain of the one
+// SetUp made, that finds no account for any address and answers each sign-in with the hook.
+func NewUnknownAddressManager(
+	base *session_manager.Manager,
+	unknownAddressSignIn session_manager_config.UnknownAddressSignIn,
+) (*session_manager.Manager, error) {
+	if base == nil {
+		return nil, nil_error.New("session manager")
+	}
+	if unknownAddressSignIn == nil {
+		return nil, nil_error.New("unknown address sign-in")
+	}
+
 	manager, err := session_manager.New(
 		base.Signer,
 		base.Db,
@@ -505,20 +536,11 @@ func NewUnknownAddressRecorder(base *session_manager.Manager) (*UnknownAddressRe
 				return nil, sql.ErrNoRows
 			},
 		),
-		session_manager_config.WithUnknownAddressSignIn(
-			func(_ context.Context, signIn *session_manager_config.SignIn) (*muxRespnose.Response, *response_error.ResponseError) {
-				recorder.mutex.Lock()
-				recorder.recorded = append(recorder.recorded, signIn)
-				recorder.mutex.Unlock()
-
-				return &muxRespnose.Response{Headers: []*muxRespnose.HeaderEntry{{Name: UnknownAddressSignInHeader, Value: "answered"}}}, nil
-			},
-		),
+		session_manager_config.WithUnknownAddressSignIn(unknownAddressSignIn),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("session manager new: %w", err)
 	}
-	recorder.Manager = manager
 
-	return recorder, nil
+	return manager, nil
 }
