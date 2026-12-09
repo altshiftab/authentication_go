@@ -581,12 +581,22 @@ func (m *Manager) RefreshSession(
 			ServerError: altshiftErrors.NewWithTrace(nil_error.New("new session token claims")),
 		}
 	}
-	// A login serving one tenant renews every session for it, as it mints them, so that a session
-	// from before the tenant was fixed, or from under another, is not renewed as it was.
-	if fixedTenant := m.Tenant; fixedTenant != nil {
-		newSessionTokenClaims.AuthorizedParty = fixedTenant.AuthorizedParty()
-		newSessionToken.TenantId = fixedTenant.Id
-		newSessionToken.TenantName = fixedTenant.Name
+	// The tenant is read again, as the roles are, rather than kept from the session renewed: the fixed
+	// one of a login serving one tenant, and otherwise the one the account belongs to now. A session
+	// from before the tenant was fixed, from under another, or of an account since moved to another
+	// tenant or to none, is not renewed for the tenant it named.
+	sessionTenant, err := tenant.Of(m.Tenant, authentication.Account)
+	if err != nil {
+		return nil, &response_error.ResponseError{
+			ServerError: altshiftErrors.New(fmt.Errorf("tenant of: %w", err)),
+		}
+	}
+	newSessionTokenClaims.AuthorizedParty = sessionTenant.AuthorizedParty()
+	newSessionToken.TenantId = ""
+	newSessionToken.TenantName = ""
+	if sessionTenant != nil {
+		newSessionToken.TenantId = sessionTenant.Id
+		newSessionToken.TenantName = sessionTenant.Name
 	}
 	newSessionTokenExpiresAt := newSessionTokenClaims.ExpiresAt
 	if newSessionTokenExpiresAt == nil {

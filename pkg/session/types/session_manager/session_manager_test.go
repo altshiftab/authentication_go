@@ -826,6 +826,67 @@ func TestManager_RefreshSession_RolesFromAccount(t *testing.T) {
 	}
 }
 
+// A renewed session names the tenant the account belongs to now, as it holds the roles the account
+// holds now, and not the tenant the session it renews named: an account moved to another tenant, or
+// taken out of one, is not renewed into the tenant it left. A login serving one tenant renews for that
+// one whatever the account says.
+func TestManager_RefreshSession_TenantFromAccount(t *testing.T) {
+	t.Parallel()
+
+	const oldAuthorizedParty = "old-id:Old AB"
+	newTenant := &tenant.Tenant{Id: "new-id", Name: "New AB"}
+
+	testCases := []struct {
+		name           string
+		options        []session_manager_config.Option
+		sessionParty   string
+		accountTenant  *tenant.Tenant
+		wantTenantId   string
+		wantTenantName string
+	}{
+		{name: "moved to another tenant", sessionParty: oldAuthorizedParty, accountTenant: newTenant, wantTenantId: "new-id", wantTenantName: "New AB"},
+		{name: "taken out of its tenant", sessionParty: oldAuthorizedParty},
+		{name: "given a tenant", accountTenant: newTenant, wantTenantId: "new-id", wantTenantName: "New AB"},
+		{name: "kept in its tenant", sessionParty: "new-id:New AB", accountTenant: newTenant, wantTenantId: "new-id", wantTenantName: "New AB"},
+		{
+			name:           "a fixed tenant over the account's",
+			options:        []session_manager_config.Option{session_manager_config.WithTenant("acme", "Acme AB")},
+			sessionParty:   oldAuthorizedParty,
+			accountTenant:  newTenant,
+			wantTenantId:   "acme",
+			wantTenantName: "Acme AB",
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			m := newManager(t, newTestSigner(t), &stubs{}, testCase.options...)
+			t.Cleanup(func() { _ = m.Db.Close() })
+
+			authentication := newAuthentication()
+			authentication.Account.Tenant = testCase.accountTenant
+
+			session := makeSessionToken(t, func(claims *session_claims.Claims) {
+				claims.AuthorizedParty = testCase.sessionParty
+			})
+			resp, respErr := m.RefreshSession(authentication, session, authentication_method.Refresh, time.Hour)
+			if respErr != nil {
+				t.Fatalf("refresh session: %+v", respErr)
+			}
+			if resp == nil {
+				t.Fatal("no response")
+			}
+
+			renewed := parseSessionToken(t, sessionCookieValue(t, resp.Headers))
+			if renewed.TenantId != testCase.wantTenantId || renewed.TenantName != testCase.wantTenantName {
+				t.Errorf("tenant %q (%q), want %q (%q)", renewed.TenantId, renewed.TenantName, testCase.wantTenantId, testCase.wantTenantName)
+			}
+		})
+	}
+}
+
 // sessionCookieAndTokenExpiry returns the session cookie's expiry and the expiry of the session
 // token it carries.
 func sessionCookieAndTokenExpiry(t *testing.T, headers []*response.HeaderEntry) (time.Time, time.Time) {
