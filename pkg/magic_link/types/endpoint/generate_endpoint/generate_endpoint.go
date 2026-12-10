@@ -8,10 +8,13 @@ import (
 	"net/http"
 	"net/mail"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/altshiftab/authentication_go/pkg/log_options"
+	"github.com/altshiftab/authentication_go/pkg/redirect_allowance"
+	"github.com/altshiftab/authentication_go/pkg/redirect_scheme"
 	"github.com/altshiftab/authentication_go/pkg/session/types/session_manager"
 
 	"github.com/altshiftab/authentication_go/pkg/log_masking"
@@ -32,6 +35,8 @@ import (
 	processorPkg "github.com/altshiftab/utils_go/pkg/http/mux/types/processor"
 	"github.com/altshiftab/utils_go/pkg/http/mux/types/request_parser/adapter"
 	"github.com/altshiftab/utils_go/pkg/http/mux/types/request_parser/query_extractor"
+	"github.com/altshiftab/utils_go/pkg/http/mux/types/request_parser/url_allower"
+	"github.com/altshiftab/utils_go/pkg/http/mux/types/request_parser/url_allower/url_allower_config"
 	muxResponse "github.com/altshiftab/utils_go/pkg/http/mux/types/response"
 	"github.com/altshiftab/utils_go/pkg/http/mux/types/response_error"
 	muxUtils "github.com/altshiftab/utils_go/pkg/http/mux/utils"
@@ -46,8 +51,6 @@ import (
 	altshiftMail "github.com/altshiftab/utils_go/pkg/mail"
 	"github.com/altshiftab/utils_go/pkg/mail/types/message"
 	"github.com/altshiftab/utils_go/pkg/mail/types/message/message_config"
-	altshiftNet "github.com/altshiftab/utils_go/pkg/net"
-	"github.com/altshiftab/utils_go/pkg/net/types/domain_parts"
 	altshiftReflect "github.com/altshiftab/utils_go/pkg/reflect"
 	"github.com/altshiftab/utils_go/pkg/schema"
 	"github.com/altshiftab/utils_go/pkg/utils"
@@ -63,7 +66,9 @@ type ParsedBodyInput struct {
 	RedirectUrl  *url.URL
 }
 
-func makeBodyProcessor(domain string) processorPkg.Processor[*ParsedBodyInput, *BodyInput] {
+// makeBodyProcessor reads the body, holding a redirect to allowance: an https URL, or an http one
+// on this machine where the service is run on it, at a host the allowance allows.
+func makeBodyProcessor(allowance *url_allower_config.Config) processorPkg.Processor[*ParsedBodyInput, *BodyInput] {
 	return processorPkg.New(func(_ context.Context, input *BodyInput) (*ParsedBodyInput, *response_error.ResponseError) {
 		if input == nil {
 			return nil, &response_error.ResponseError{
@@ -118,17 +123,33 @@ func makeBodyProcessor(domain string) processorPkg.Processor[*ParsedBodyInput, *
 				}
 			}
 
+			// The link sends whoever follows it on to the redirect once signed in, so it is held to
+			// what a sign-in's start holds it to: a host alone says nothing of the scheme, and a
+			// plain http address is anyone's on the way there to answer.
+			if !redirect_scheme.Allowed(parsedRedirect, allowance.AllowLocalhost) {
+				return nil, &response_error.ResponseError{
+					ClientError: altshiftErrors.NewWithTrace(
+						fmt.Errorf("%w: redirect url scheme", altshiftErrors.ErrValidationError),
+						parsedRedirect.Scheme,
+					),
+					ProblemDetail: problem_detail.New(
+						http.StatusUnprocessableEntity,
+						problem_detail_config.WithDetail("The redirect URL must be an https URL."),
+					),
+				}
+			}
+
 			hostname := parsedRedirect.Hostname()
-			if !altshiftNet.IsLocalhost(domain) || !altshiftNet.IsLocalhost(hostname) {
-				parts := domain_parts.New(hostname)
-				if parts == nil || parts.RegisteredDomain != domain {
-					return nil, &response_error.ResponseError{
-						ClientError: altshiftErrors.NewWithTrace(errDisallowedRedirectHostname, hostname),
-						ProblemDetail: problem_detail.New(
-							http.StatusUnprocessableEntity,
-							problem_detail_config.WithDetail("The redirect URL hostname is not allowed."),
-						),
-					}
+			if refusal := url_allower.Validate(parsedRedirect, allowance); refusal != nil {
+				if refusal.ServerError != nil {
+					return nil, refusal
+				}
+				return nil, &response_error.ResponseError{
+					ClientError: altshiftErrors.NewWithTrace(errDisallowedRedirectHostname, hostname),
+					ProblemDetail: problem_detail.New(
+						http.StatusUnprocessableEntity,
+						problem_detail_config.WithDetail("The redirect URL hostname is not allowed."),
+					),
 				}
 			}
 
@@ -143,7 +164,8 @@ func makeBodyProcessor(domain string) processorPkg.Processor[*ParsedBodyInput, *
 // only its type is kept, beside this.
 var errUnreadableAddress = stdErrors.New("the address could not be read")
 
-// errDisallowedRedirectHostname is a redirect outside the registered domain; the hostname is its value.
+// errDisallowedRedirectHostname is a redirect to a host the endpoint does not allow; the hostname is
+// its value.
 var errDisallowedRedirectHostname = stdErrors.New("disallowed redirect hostname")
 
 type Endpoint struct {
@@ -154,6 +176,16 @@ type Endpoint struct {
 	MessageBuilder     generate_endpoint_config.MessageBuilder
 	AccountChecker     generate_endpoint_config.AccountChecker
 	MinResponseLatency time.Duration
+
+	// AllowedRedirectHosts and AllowedRedirectDomains, where either is set, are where a link may send
+	// whoever follows it, in place of every host of the domain the endpoint is initialized with: the
+	// hosts exactly, and the domains with every name under them; see
+	// generate_endpoint_config.WithAllowedRedirectHosts.
+	AllowedRedirectHosts   []string
+	AllowedRedirectDomains []string
+	// RestrictRedirectHosts has Initialize refuse an endpoint naming no AllowedRedirectHosts or
+	// AllowedRedirectDomains, rather than take it to allow every host of the domain.
+	RestrictRedirectHosts bool
 
 	// Log is what the request log says about the address a link is asked for; see
 	// generate_endpoint_config.WithLog.
@@ -205,10 +237,20 @@ func (e *Endpoint) Initialize(
 		return altshiftErrors.NewWithTrace(nil_error.New("account checker"))
 	}
 
+	allowance, err := redirect_allowance.Options(
+		domain,
+		e.AllowedRedirectHosts,
+		e.AllowedRedirectDomains,
+		e.RestrictRedirectHosts,
+	)
+	if err != nil {
+		return fmt.Errorf("redirect allowance options: %w", err)
+	}
+
 	e.BodyLoader.Parser = bodyParserAdapter.New(
 		body_parser.NewWithProcessor(
 			json_body_parser.New[*BodyInput](),
-			makeBodyProcessor(domain),
+			makeBodyProcessor(url_allower_config.New(allowance...)),
 		),
 	)
 
@@ -374,14 +416,17 @@ func New(options ...generate_endpoint_config.Option) *Endpoint {
 				},
 			},
 		},
-		LinkExpiration:     config.LinkExpiration,
-		SubjectBuilder:     config.SubjectBuilder,
-		ReplyToAddresses:   config.ReplyToAddresses,
-		MessageBuilder:     config.MessageBuilder,
-		AccountChecker:     config.AccountChecker,
-		MinResponseLatency: config.MinResponseLatency,
-		Log:                config.Log,
-		makeNonce:          config.MakeNonce,
+		LinkExpiration:         config.LinkExpiration,
+		SubjectBuilder:         config.SubjectBuilder,
+		ReplyToAddresses:       config.ReplyToAddresses,
+		MessageBuilder:         config.MessageBuilder,
+		AccountChecker:         config.AccountChecker,
+		MinResponseLatency:     config.MinResponseLatency,
+		AllowedRedirectHosts:   slices.Clone(config.AllowedRedirectHosts),
+		AllowedRedirectDomains: slices.Clone(config.AllowedRedirectDomains),
+		RestrictRedirectHosts:  config.RestrictRedirectHosts,
+		Log:                    config.Log,
+		makeNonce:              config.MakeNonce,
 	}
 }
 

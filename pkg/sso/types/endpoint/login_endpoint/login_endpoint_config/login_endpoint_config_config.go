@@ -17,12 +17,13 @@ var (
 )
 
 type Config struct {
-	CallbackCookieName   string
-	OauthFlowDuration    time.Duration
-	Nonce                bool
-	AllowedRedirectHosts []string
-	// RestrictRedirectHosts is a config WithAllowedRedirectHosts was given, whose hosts the endpoint
-	// then holds to be named even where none are.
+	CallbackCookieName     string
+	OauthFlowDuration      time.Duration
+	Nonce                  bool
+	AllowedRedirectHosts   []string
+	AllowedRedirectDomains []string
+	// RestrictRedirectHosts is a config WithAllowedRedirectHosts or WithAllowedRedirectDomains was
+	// given, whose hosts or domains the endpoint then holds to be named even where none are.
 	RestrictRedirectHosts bool
 	InsertOauthFlow       func(ctx context.Context, state string, codeVerifier string, redirectUrl string, expirationDuration time.Duration, database *sql.DB) (*oauth_flow.Flow, error)
 }
@@ -72,6 +73,19 @@ func WithNonce(nonce bool) Option {
 func WithAllowedRedirectHosts(hosts ...string) Option {
 	return func(config *Config) {
 		config.AllowedRedirectHosts = hosts
+		config.RestrictRedirectHosts = true
+	}
+}
+
+// WithAllowedRedirectDomains holds where the browser may be sent once signed in to these domains
+// and every name under them, beside any hosts WithAllowedRedirectHosts names, in place of every
+// host of the endpoint's registered domain. A login serving many tenants names the domains their
+// hosts sit under, which come and go with the tenants, and leaves out whatever else the registered
+// domain holds. A domain is a name alone, as a host is; the endpoint refuses to start with none
+// named, or with one that is not a name.
+func WithAllowedRedirectDomains(domains ...string) Option {
+	return func(config *Config) {
+		config.AllowedRedirectDomains = domains
 		config.RestrictRedirectHosts = true
 	}
 }

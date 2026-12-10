@@ -15,14 +15,17 @@ import (
 
 	accountPkg "github.com/altshiftab/authentication_go/pkg/database/types/account"
 	authenticationPkg "github.com/altshiftab/authentication_go/pkg/database/types/authentication"
+	"github.com/altshiftab/authentication_go/pkg/redirect_allowance"
 	loginTesting "github.com/altshiftab/authentication_go/pkg/session/testing"
 	"github.com/altshiftab/authentication_go/pkg/session/types/authorizer_request_parser"
 	"github.com/altshiftab/authentication_go/pkg/session/types/authorizer_request_parser/authorizer_request_parser_config"
 	"github.com/altshiftab/authentication_go/pkg/session/types/navigation_refresh_handler/navigation_refresh_handler_config"
 	"github.com/altshiftab/authentication_go/pkg/session/types/session_manager"
 	altshiftCryptoEddsa "github.com/altshiftab/utils_go/pkg/crypto/eddsa"
+	"github.com/altshiftab/utils_go/pkg/errors/types/empty_error"
 	muxPkg "github.com/altshiftab/utils_go/pkg/http/mux"
 	"github.com/altshiftab/utils_go/pkg/http/mux/types/endpoint"
+	altshiftTestingCmp "github.com/altshiftab/utils_go/pkg/testing/cmp"
 )
 
 const (
@@ -86,13 +89,9 @@ func liveAuthentication() *authenticationPkg.Authentication {
 	}
 }
 
-// newServer serves the sign-in page with the handler attached, exactly as a service would: the
-// static content stays in place, so the dispatch between page and redirect is what is exercised.
-func newServer(
-	t *testing.T,
-	authentication *authenticationPkg.Authentication,
-	selectError error,
-) *httptest.Server {
+// newDependencies are what the handler is made with: an authorizer that tolerates an expired token,
+// and a session manager for the test site.
+func newDependencies(t *testing.T) (*authorizer_request_parser.Parser, *session_manager.Manager) {
 	t.Helper()
 
 	authorizer, err := authorizer_request_parser.New(
@@ -110,14 +109,34 @@ func newServer(
 		t.Fatalf("session manager new: %v", err)
 	}
 
+	return authorizer, sessionManager
+}
+
+// newServer serves the sign-in page with the handler attached, exactly as a service would: the
+// static content stays in place, so the dispatch between page and redirect is what is exercised.
+func newServer(
+	t *testing.T,
+	authentication *authenticationPkg.Authentication,
+	selectError error,
+	options ...navigation_refresh_handler_config.Option,
+) *httptest.Server {
+	t.Helper()
+
+	authorizer, sessionManager := newDependencies(t)
+
 	handler, err := New(
 		authorizer,
 		sessionManager,
-		navigation_refresh_handler_config.WithSelectRefreshAuthentication(
-			func(context.Context, string, *sql.DB) (*authenticationPkg.Authentication, error) {
-				return authentication, selectError
+		append(
+			[]navigation_refresh_handler_config.Option{
+				navigation_refresh_handler_config.WithSelectRefreshAuthentication(
+					func(context.Context, string, *sql.DB) (*authenticationPkg.Authentication, error) {
+						return authentication, selectError
+					},
+				),
 			},
-		),
+			options...,
+		)...,
 	)
 	if err != nil {
 		t.Fatalf("new: %v", err)
@@ -168,6 +187,7 @@ func TestHandler(t *testing.T) {
 		cookie         func(*testing.T) string
 		authentication *authenticationPkg.Authentication
 		selectError    error
+		options        []navigation_refresh_handler_config.Option
 		// expectedStatusCode defaults to 303, i.e. the session was renewed.
 		expectedStatusCode int
 	}{
@@ -210,6 +230,30 @@ func TestHandler(t *testing.T) {
 			redirect:           "https://evil.example.net/",
 			cookie:             func(t *testing.T) string { return expiredCookie(t) },
 			authentication:     liveAuthentication(),
+			expectedStatusCode: http.StatusOK,
+		},
+		{
+			name:               "a target under an allowed domain is followed",
+			redirect:           "https://dd.acme.tenants.example.com/orders",
+			cookie:             func(t *testing.T) string { return expiredCookie(t) },
+			authentication:     liveAuthentication(),
+			options:            restrictedOptions(),
+			expectedStatusCode: http.StatusSeeOther,
+		},
+		{
+			name:               "an allowed host is followed",
+			redirect:           "https://login.example.com/",
+			cookie:             func(t *testing.T) string { return expiredCookie(t) },
+			authentication:     liveAuthentication(),
+			options:            restrictedOptions(),
+			expectedStatusCode: http.StatusSeeOther,
+		},
+		{
+			name:               "a target on the site outside the allowed hosts and domains is refused",
+			redirect:           redirectTarget,
+			cookie:             func(t *testing.T) string { return expiredCookie(t) },
+			authentication:     liveAuthentication(),
+			options:            restrictedOptions(),
 			expectedStatusCode: http.StatusOK,
 		},
 		{
@@ -297,7 +341,7 @@ func TestHandler(t *testing.T) {
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 
-			server := newServer(t, testCase.authentication, testCase.selectError)
+			server := newServer(t, testCase.authentication, testCase.selectError, testCase.options...)
 
 			requestUrl := server.URL + requestPath
 			if !testCase.omitRedirect {
@@ -376,8 +420,18 @@ func TestHandler(t *testing.T) {
 	}
 }
 
+// restrictedOptions name hosts and domains under the cookie's own, as a central login's would: its own
+// host and the domains its tenants sit under, leaving out the rest of the site.
+func restrictedOptions() []navigation_refresh_handler_config.Option {
+	return []navigation_refresh_handler_config.Option{
+		navigation_refresh_handler_config.WithAllowedRedirectHosts("login." + loginTesting.RegisteredDomain),
+		navigation_refresh_handler_config.WithAllowedRedirectDomains("tenants." + loginTesting.RegisteredDomain),
+	}
+}
+
 // TestRedirectUrl covers which targets the browser is sent back to: on the site the cookie is scoped
-// to, and over https, or over plain http only where the cookie is scoped to this machine.
+// to, or the hosts and domains named in its place, and over https, or over plain http only where
+// the cookie is scoped to this machine.
 func TestRedirectUrl(t *testing.T) {
 	t.Parallel()
 
@@ -385,9 +439,19 @@ func TestRedirectUrl(t *testing.T) {
 		name         string
 		value        string
 		cookieDomain string
+		options      []navigation_refresh_handler_config.Option
 		want         string
 	}{
 		{name: "https on the site", value: "https://app.example.com/orders", cookieDomain: "example.com", want: "https://app.example.com/orders"},
+		{name: "the site in another case", value: "https://App.Example.com/orders", cookieDomain: "example.com", want: "https://App.Example.com/orders"},
+		{name: "a dotted capital i", value: "https://app.exampl%C4%B0.com/", cookieDomain: "example.com"},
+		{name: "a dotted capital i under the site", value: "https://s%C4%B0tes.example.com/", cookieDomain: "sites.example.com"},
+		{name: "credentials on the site", value: "https://someone@app.example.com/", cookieDomain: "example.com"},
+		{name: "a fullwidth solidus", value: "https://evil.test%EF%BC%8F.example.com/", cookieDomain: "example.com"},
+		{name: "under a named domain", value: "https://dd.acme.tenants.example.com/", cookieDomain: "example.com", options: restrictedOptions(), want: "https://dd.acme.tenants.example.com/"},
+		{name: "a named host", value: "https://login.example.com/", cookieDomain: "example.com", options: restrictedOptions(), want: "https://login.example.com/"},
+		{name: "on the site, outside what is named", value: "https://status.example.com/", cookieDomain: "example.com", options: restrictedOptions()},
+		{name: "under a named host", value: "https://x.login.example.com/", cookieDomain: "example.com", options: restrictedOptions()},
 		{name: "plain http on the site", value: "http://app.example.com/orders", cookieDomain: "example.com"},
 		{name: "a script on the site", value: "javascript://app.example.com/%0aalert(1)", cookieDomain: "example.com"},
 		{name: "an app's scheme on the site", value: "com.example.app://app.example.com/", cookieDomain: "example.com"},
@@ -400,7 +464,12 @@ func TestRedirectUrl(t *testing.T) {
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 
-			got, err := redirectUrl(testCase.value, testCase.cookieDomain)
+			allowance, err := redirectAllowance(testCase.cookieDomain, navigation_refresh_handler_config.New(testCase.options...))
+			if err != nil {
+				t.Fatalf("%s: redirect allowance: %v", testCase.name, err)
+			}
+
+			got, err := redirectUrl(testCase.value, allowance)
 			if err != nil {
 				t.Fatalf("%s: redirect url: %v", testCase.name, err)
 			}
@@ -412,6 +481,48 @@ func TestRedirectUrl(t *testing.T) {
 			if gotString != testCase.want {
 				t.Errorf("%s: target %q, want %q", testCase.name, gotString, testCase.want)
 			}
+		})
+	}
+}
+
+// A handler asked to hold its targets to hosts or domains that names none, or one no host could be,
+// does not start: the first would otherwise follow every target on the site, the second none.
+func TestNew_AllowedRedirects(t *testing.T) {
+	t.Parallel()
+
+	hosts := navigation_refresh_handler_config.WithAllowedRedirectHosts
+	domains := navigation_refresh_handler_config.WithAllowedRedirectDomains
+
+	testCases := []struct {
+		name      string
+		options   []navigation_refresh_handler_config.Option
+		wantEmpty string
+		wantErr   error
+	}{
+		// An unset setting, split into nothing.
+		{name: "no host", options: []navigation_refresh_handler_config.Option{hosts()}, wantEmpty: "allowed redirect hosts"},
+		{name: "no host or domain", options: []navigation_refresh_handler_config.Option{hosts(), domains()}, wantEmpty: "allowed redirect hosts"},
+		{name: "an empty domain", options: []navigation_refresh_handler_config.Option{domains("")}, wantEmpty: "allowed redirect domain"},
+		{name: "a wildcard domain", options: []navigation_refresh_handler_config.Option{domains("*.tenants.example.com")}, wantErr: redirect_allowance.ErrNotHostName},
+		{name: "a host with a port", options: []navigation_refresh_handler_config.Option{hosts("login.example.com:443")}, wantErr: redirect_allowance.ErrNotHostName},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			authorizer, sessionManager := newDependencies(t)
+			handler, err := New(authorizer, sessionManager, testCase.options...)
+			if handler != nil {
+				t.Errorf("%s: got a handler", testCase.name)
+			}
+			if testCase.wantErr != nil {
+				if !errors.Is(err, testCase.wantErr) {
+					t.Errorf("%s: %v, want %v", testCase.name, err, testCase.wantErr)
+				}
+				return
+			}
+			altshiftTestingCmp.CompareErr(t, err, empty_error.New(testCase.wantEmpty))
 		})
 	}
 }

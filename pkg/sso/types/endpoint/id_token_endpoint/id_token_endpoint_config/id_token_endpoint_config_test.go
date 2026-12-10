@@ -1,6 +1,9 @@
 package id_token_endpoint_config
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
 
 func TestNew(t *testing.T) {
 	t.Parallel()
@@ -78,6 +81,41 @@ func TestWithReturnUrlDomain(t *testing.T) {
 
 			if got := New(testCase.options...).ReturnUrlDomain; got != testCase.want {
 				t.Errorf("%s: ReturnUrlDomain = %q, want %q", testCase.name, got, testCase.want)
+			}
+		})
+	}
+}
+
+func TestWithAllowedReturnUrls(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name         string
+		options      []Option
+		wantHosts    []string
+		wantDomains  []string
+		wantRestrict bool
+	}{
+		{name: "default: none"},
+		{name: "hosts", options: []Option{WithAllowedReturnUrlHosts("login.example.com")}, wantHosts: []string{"login.example.com"}, wantRestrict: true},
+		{name: "domains", options: []Option{WithAllowedReturnUrlDomains("tenants.example.com")}, wantDomains: []string{"tenants.example.com"}, wantRestrict: true},
+		// An unset setting split into nothing still asks for hosts, which the endpoint then refuses.
+		{name: "none named", options: []Option{WithAllowedReturnUrlHosts(), WithAllowedReturnUrlDomains()}, wantRestrict: true},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			config := New(testCase.options...)
+			if !slices.Equal(config.AllowedReturnUrlHosts, testCase.wantHosts) {
+				t.Errorf("%s: AllowedReturnUrlHosts = %q, want %q", testCase.name, config.AllowedReturnUrlHosts, testCase.wantHosts)
+			}
+			if !slices.Equal(config.AllowedReturnUrlDomains, testCase.wantDomains) {
+				t.Errorf("%s: AllowedReturnUrlDomains = %q, want %q", testCase.name, config.AllowedReturnUrlDomains, testCase.wantDomains)
+			}
+			if config.RestrictReturnUrlHosts != testCase.wantRestrict {
+				t.Errorf("%s: RestrictReturnUrlHosts = %t, want %t", testCase.name, config.RestrictReturnUrlHosts, testCase.wantRestrict)
 			}
 		})
 	}

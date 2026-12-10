@@ -3,6 +3,7 @@ package navigation_refresh_handler_config
 import (
 	"context"
 	"database/sql"
+	"slices"
 	"testing"
 	"time"
 
@@ -81,4 +82,39 @@ func TestOptions(t *testing.T) {
 			t.Errorf("expected the configured function to be invoked")
 		}
 	})
+}
+
+func TestWithAllowedRedirects(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name         string
+		options      []Option
+		wantHosts    []string
+		wantDomains  []string
+		wantRestrict bool
+	}{
+		{name: "default: none"},
+		{name: "hosts", options: []Option{WithAllowedRedirectHosts("login.example.com")}, wantHosts: []string{"login.example.com"}, wantRestrict: true},
+		{name: "domains", options: []Option{WithAllowedRedirectDomains("tenants.example.com")}, wantDomains: []string{"tenants.example.com"}, wantRestrict: true},
+		// An unset setting split into nothing still asks for hosts, which the handler then refuses.
+		{name: "none named", options: []Option{WithAllowedRedirectHosts(), WithAllowedRedirectDomains()}, wantRestrict: true},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			config := New(testCase.options...)
+			if !slices.Equal(config.AllowedRedirectHosts, testCase.wantHosts) {
+				t.Errorf("%s: AllowedRedirectHosts = %q, want %q", testCase.name, config.AllowedRedirectHosts, testCase.wantHosts)
+			}
+			if !slices.Equal(config.AllowedRedirectDomains, testCase.wantDomains) {
+				t.Errorf("%s: AllowedRedirectDomains = %q, want %q", testCase.name, config.AllowedRedirectDomains, testCase.wantDomains)
+			}
+			if config.RestrictRedirectHosts != testCase.wantRestrict {
+				t.Errorf("%s: RestrictRedirectHosts = %t, want %t", testCase.name, config.RestrictRedirectHosts, testCase.wantRestrict)
+			}
+		})
+	}
 }

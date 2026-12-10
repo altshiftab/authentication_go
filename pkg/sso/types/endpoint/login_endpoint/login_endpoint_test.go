@@ -585,6 +585,10 @@ func TestEndpoint_AllowedRedirectHosts(t *testing.T) {
 	tenantHosts := []login_endpoint_config.Option{
 		login_endpoint_config.WithAllowedRedirectHosts("dd.acme."+testing2.Domain, "login.acme."+testing2.Domain),
 	}
+	centralHosts := []login_endpoint_config.Option{
+		login_endpoint_config.WithAllowedRedirectHosts("login." + testing2.Domain),
+		login_endpoint_config.WithAllowedRedirectDomains("tenants."+testing2.Domain, "admin."+testing2.Domain),
+	}
 
 	testCases := []struct {
 		name       string
@@ -606,6 +610,17 @@ func TestEndpoint_AllowedRedirectHosts(t *testing.T) {
 		},
 		{name: "without the hosts, any host of the domain", redirect: "https://dd.other." + testing2.Domain + "/orders", wantStatus: http.StatusFound},
 		{name: "without the hosts, no other site", redirect: "https://example.org", wantStatus: http.StatusBadRequest},
+		// A login serving many tenants names its own host and the domain their hosts sit under, and
+		// leaves out whatever else the registered domain holds.
+		{name: "its own host beside the domains", options: centralHosts, redirect: "https://login." + testing2.Domain + "/back", wantStatus: http.StatusFound},
+		{name: "a host under a domain", options: centralHosts, redirect: "https://dd.acme.tenants." + testing2.Domain + "/orders", wantStatus: http.StatusFound},
+		{name: "a domain itself", options: centralHosts, redirect: "https://admin." + testing2.Domain + "/", wantStatus: http.StatusFound},
+		{name: "a host under another domain", options: centralHosts, redirect: "https://office.admin." + testing2.Domain + "/", wantStatus: http.StatusFound},
+		{name: "the registered domain beside them", options: centralHosts, redirect: "https://" + testing2.Domain + "/", wantStatus: http.StatusBadRequest},
+		{name: "a host the domains leave out", options: centralHosts, redirect: "https://status." + testing2.Domain + "/", wantStatus: http.StatusBadRequest},
+		{name: "a host under its own host", options: centralHosts, redirect: "https://x.login." + testing2.Domain + "/", wantStatus: http.StatusBadRequest},
+		{name: "a domain named in capitals", options: []login_endpoint_config.Option{login_endpoint_config.WithAllowedRedirectDomains("Tenants." + testing2.Domain)}, redirect: "https://dd.acme.tenants." + testing2.Domain + "/", wantStatus: http.StatusFound},
+		{name: "a host under a domain over http", options: centralHosts, redirect: "http://dd.acme.tenants." + testing2.Domain + "/", wantStatus: http.StatusBadRequest},
 	}
 
 	for _, testCase := range testCases {
@@ -619,29 +634,36 @@ func TestEndpoint_AllowedRedirectHosts(t *testing.T) {
 	}
 }
 
-// Hosts that could never match a redirect are refused at the start, rather than refusing every
-// sign-in or, named none, allowing every host of the domain.
-func TestInitialize_AllowedRedirectHosts(t *testing.T) {
+// Hosts or domains that could never match a redirect are refused at the start, rather than refusing
+// every sign-in or, named none, allowing every host of the domain.
+func TestInitialize_AllowedRedirects(t *testing.T) {
 	t.Parallel()
+
+	hosts := login_endpoint_config.WithAllowedRedirectHosts
+	domains := login_endpoint_config.WithAllowedRedirectDomains
 
 	testCases := []struct {
 		name      string
-		hosts     []string
+		option    login_endpoint_config.Option
 		wantEmpty string
 		wantErr   error
 	}{
-		{name: "an empty host", hosts: []string{"dd.acme." + testing2.Domain, ""}, wantEmpty: "allowed redirect host"},
+		{name: "an empty host", option: hosts("dd.acme."+testing2.Domain, ""), wantEmpty: "allowed redirect host"},
 		// An unset setting, split into nothing.
-		{name: "no host", wantEmpty: "allowed redirect hosts"},
-		{name: "a host with a port", hosts: []string{"dd.acme." + testing2.Domain + ":443"}, wantErr: ErrNotHostName},
-		{name: "a URL", hosts: []string{"https://dd.acme." + testing2.Domain}, wantErr: ErrNotHostName},
+		{name: "no host", option: hosts(), wantEmpty: "allowed redirect hosts"},
+		{name: "a host with a port", option: hosts("dd.acme." + testing2.Domain + ":443"), wantErr: ErrNotHostName},
+		{name: "a URL", option: hosts("https://dd.acme." + testing2.Domain), wantErr: ErrNotHostName},
+		{name: "an empty domain", option: domains("tenants."+testing2.Domain, ""), wantEmpty: "allowed redirect domain"},
+		{name: "no domain", option: domains(), wantEmpty: "allowed redirect hosts"},
+		{name: "a domain with a port", option: domains("tenants." + testing2.Domain + ":443"), wantErr: ErrNotHostName},
+		{name: "a domain written as a wildcard URL", option: domains("https://*.tenants." + testing2.Domain), wantErr: ErrNotHostName},
 	}
 
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 
-			testEndpoint, err := New(defaultPath, defaultCallbackPath, login_endpoint_config.WithAllowedRedirectHosts(testCase.hosts...))
+			testEndpoint, err := New(defaultPath, defaultCallbackPath, testCase.option)
 			if err != nil {
 				t.Fatalf("%s: new endpoint: %v", testCase.name, err)
 			}

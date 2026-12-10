@@ -64,6 +64,21 @@ func TestOptions(t *testing.T) {
 				if !slices.Equal(config.AllowedRedirectHosts, []string{"dd.acme.example.com", "login.acme.example.com"}) {
 					t.Errorf("allowed redirect hosts: got %q", config.AllowedRedirectHosts)
 				}
+				if !config.RestrictRedirectHosts {
+					t.Error("restrict redirect hosts: got false")
+				}
+			},
+		},
+		{
+			name:   "with allowed redirect domains",
+			option: WithAllowedRedirectDomains("tenants.example.com"),
+			check: func(t *testing.T, config *Config) {
+				if !slices.Equal(config.AllowedRedirectDomains, []string{"tenants.example.com"}) {
+					t.Errorf("allowed redirect domains: got %q", config.AllowedRedirectDomains)
+				}
+				if !config.RestrictRedirectHosts {
+					t.Error("restrict redirect hosts: got false")
+				}
 			},
 		},
 	}

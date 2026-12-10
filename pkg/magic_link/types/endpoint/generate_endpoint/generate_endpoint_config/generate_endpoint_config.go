@@ -50,6 +50,15 @@ type Config struct {
 	AccountChecker     AccountChecker
 	MinResponseLatency time.Duration
 
+	// AllowedRedirectHosts and AllowedRedirectDomains, where either is set, are where a link may
+	// send whoever follows it in place of every host of the registered domain: the hosts exactly,
+	// and the domains with every name under them. Empty by default.
+	AllowedRedirectHosts   []string
+	AllowedRedirectDomains []string
+	// RestrictRedirectHosts is a config WithAllowedRedirectHosts or WithAllowedRedirectDomains was
+	// given, whose hosts or domains the endpoint then holds to be named even where none are.
+	RestrictRedirectHosts bool
+
 	// Log is what the endpoint's audit lines say about the person they concern, and what the
 	// service adds to them; see log_options. Empty by default: an id, and no address at all.
 	Log *log_options.Config
@@ -133,5 +142,27 @@ func WithMinResponseLatency(minResponseLatency time.Duration) Option {
 func WithLog(options ...log_options.Option) Option {
 	return func(config *Config) {
 		config.Log = log_options.New(options...)
+	}
+}
+
+// WithAllowedRedirectHosts holds where a link sends whoever follows it, once signed in, to these
+// hosts exactly, beside any domains WithAllowedRedirectDomains names, in place of every host of
+// the registered domain the endpoint is initialized with: as
+// login_endpoint_config.WithAllowedRedirectHosts holds the sign-in's start, which a link is the
+// other way into. The endpoint refuses to start with no hosts or domains named, so that a list
+// read from an unset setting does not open the registered domain up again.
+func WithAllowedRedirectHosts(hosts ...string) Option {
+	return func(config *Config) {
+		config.AllowedRedirectHosts = hosts
+		config.RestrictRedirectHosts = true
+	}
+}
+
+// WithAllowedRedirectDomains holds where a link sends whoever follows it to these domains and every
+// name under them, beside any hosts WithAllowedRedirectHosts names; see WithAllowedRedirectHosts.
+func WithAllowedRedirectDomains(domains ...string) Option {
+	return func(config *Config) {
+		config.AllowedRedirectDomains = domains
+		config.RestrictRedirectHosts = true
 	}
 }

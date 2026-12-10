@@ -29,6 +29,15 @@ type Config struct {
 	// session_manager_config.SignIn.ReturnUrl). Empty by default: the endpoint takes no query
 	// parameters at all.
 	ReturnUrlDomain string
+
+	// AllowedReturnUrlHosts and AllowedReturnUrlDomains, where either is set, are what a return
+	// URL's host may be in place of every host of ReturnUrlDomain: the hosts exactly, and the
+	// domains with every name under them. Empty by default.
+	AllowedReturnUrlHosts   []string
+	AllowedReturnUrlDomains []string
+	// RestrictReturnUrlHosts is a config WithAllowedReturnUrlHosts or WithAllowedReturnUrlDomains
+	// was given, whose hosts or domains the endpoint then holds to be named even where none are.
+	RestrictReturnUrlHosts bool
 }
 
 type Option func(*Config)
@@ -64,5 +73,28 @@ func WithLog(options ...log_options.Option) Option {
 func WithReturnUrlDomain(domain string) Option {
 	return func(config *Config) {
 		config.ReturnUrlDomain = domain
+	}
+}
+
+// WithAllowedReturnUrlHosts holds a return URL to these hosts exactly, beside any domains
+// WithAllowedReturnUrlDomains names, in place of every host of the registered domain
+// WithReturnUrlDomain names, which is still what has the endpoint take a return URL at all. A page
+// sends the browser to the return URL the endpoint took, so the endpoint names what the service's
+// sign-in may lead to, as login_endpoint_config.WithAllowedRedirectHosts does for the sign-in's
+// start. The endpoint refuses to start with no hosts or domains named, so that a list read from an
+// unset setting does not open the registered domain up again.
+func WithAllowedReturnUrlHosts(hosts ...string) Option {
+	return func(config *Config) {
+		config.AllowedReturnUrlHosts = hosts
+		config.RestrictReturnUrlHosts = true
+	}
+}
+
+// WithAllowedReturnUrlDomains holds a return URL to these domains and every name under them, beside
+// any hosts WithAllowedReturnUrlHosts names; see WithAllowedReturnUrlHosts.
+func WithAllowedReturnUrlDomains(domains ...string) Option {
+	return func(config *Config) {
+		config.AllowedReturnUrlDomains = domains
+		config.RestrictReturnUrlHosts = true
 	}
 }

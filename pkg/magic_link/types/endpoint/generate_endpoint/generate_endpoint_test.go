@@ -2,6 +2,7 @@ package generate_endpoint
 
 import (
 	"context"
+	"encoding/json/v2"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -13,10 +14,13 @@ import (
 
 	magicLinkTesting "github.com/altshiftab/authentication_go/pkg/magic_link/testing"
 	"github.com/altshiftab/authentication_go/pkg/magic_link/types/endpoint/generate_endpoint/generate_endpoint_config"
+	"github.com/altshiftab/authentication_go/pkg/redirect_allowance"
 	"github.com/altshiftab/authentication_go/pkg/session/types/session_manager"
+	"github.com/altshiftab/utils_go/pkg/errors/types/empty_error"
 	muxPkg "github.com/altshiftab/utils_go/pkg/http/mux"
 	muxTesting "github.com/altshiftab/utils_go/pkg/http/mux/testing"
 	"github.com/altshiftab/utils_go/pkg/http/types/problem_detail"
+	altshiftTestingCmp "github.com/altshiftab/utils_go/pkg/testing/cmp"
 )
 
 // Errors the tests' stand-ins fail with.
@@ -123,6 +127,28 @@ func TestEndpoint(t *testing.T) {
 					Detail: "The redirect URL hostname is not allowed.",
 				},
 				Body: []byte(`{"email_address":"` + magicLinkTesting.ValidEmail + `","redirect":"https://evil.com/phish"}`),
+			},
+		},
+		{
+			// A link sends whoever follows it on to the redirect, so a plain http one would send them
+			// on in the clear, for anyone on the way to answer.
+			name: "redirect over http",
+			args: &muxTesting.Args{
+				ExpectedStatusCode: http.StatusUnprocessableEntity,
+				ExpectedProblemDetail: &problem_detail.Detail{
+					Detail: "The redirect URL must be an https URL.",
+				},
+				Body: []byte(`{"email_address":"` + magicLinkTesting.ValidEmail + `","redirect":"http://app.example.com/dashboard"}`),
+			},
+		},
+		{
+			name: "redirect to a script naming an allowed host",
+			args: &muxTesting.Args{
+				ExpectedStatusCode: http.StatusUnprocessableEntity,
+				ExpectedProblemDetail: &problem_detail.Detail{
+					Detail: "The redirect URL must be an https URL.",
+				},
+				Body: []byte(`{"email_address":"` + magicLinkTesting.ValidEmail + `","redirect":"javascript://app.example.com/%0aalert(1)"}`),
 			},
 		},
 		{
@@ -410,6 +436,109 @@ func TestEndpoint_AccountCheckerReturnUrl(t *testing.T) {
 			if len(told) != 1 || told[0] != testCase.wantUrl {
 				t.Errorf("%s: told %q, want %q", testCase.name, told, testCase.wantUrl)
 			}
+		})
+	}
+}
+
+// A service that names hosts and domains holds a link's redirect to them, in place of every host of
+// its registered domain, as its sign-in's start is held.
+func TestEndpoint_AllowedRedirects(t *testing.T) {
+	t.Parallel()
+
+	signer := magicLinkTesting.NewSigner()
+	fromAddress := magicLinkTesting.MustFromAddress()
+	linkBaseUrl := magicLinkTesting.MustParseUrl(magicLinkTesting.LinkBaseUrl)
+
+	testCases := []struct {
+		name       string
+		redirect   string
+		wantStatus int
+	}{
+		{name: "its own host", redirect: "https://login." + magicLinkTesting.Domain + "/oauth/authorize?client_id=a", wantStatus: http.StatusNoContent},
+		{name: "a host under a domain", redirect: "https://dd.acme.tenants." + magicLinkTesting.Domain + "/", wantStatus: http.StatusNoContent},
+		{name: "a host of the registered domain they leave out", redirect: "https://status." + magicLinkTesting.Domain + "/", wantStatus: http.StatusUnprocessableEntity},
+		{name: "the registered domain", redirect: "https://" + magicLinkTesting.Domain + "/", wantStatus: http.StatusUnprocessableEntity},
+		{name: "a name merely ending in a domain's letters", redirect: "https://eviltenants." + magicLinkTesting.Domain + "/", wantStatus: http.StatusUnprocessableEntity},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			fakeSender := &magicLinkTesting.FakeMailSender{}
+			testEndpoint := New(
+				generate_endpoint_config.WithAccountChecker(func(context.Context, string) (bool, error) { return true, nil }),
+				generate_endpoint_config.WithAllowedRedirectHosts("login."+magicLinkTesting.Domain),
+				generate_endpoint_config.WithAllowedRedirectDomains("tenants."+magicLinkTesting.Domain),
+			)
+			if err := testEndpoint.Initialize(fakeSender, signer, fromAddress, linkBaseUrl, magicLinkTesting.Domain); err != nil {
+				t.Fatalf("%s: initialize: %v", testCase.name, err)
+			}
+			mux := &muxPkg.Mux{}
+			mux.Add(testEndpoint.Endpoint.Endpoint)
+			httpServer := httptest.NewServer(mux)
+			defer httpServer.Close()
+
+			body, err := json.Marshal(map[string]string{"email_address": magicLinkTesting.ValidEmail, "redirect": testCase.redirect})
+			if err != nil {
+				t.Fatalf("%s: json marshal: %v", testCase.name, err)
+			}
+			args := &muxTesting.Args{
+				Path:               testEndpoint.Path,
+				Method:             testEndpoint.Method,
+				Headers:            [][2]string{{"Content-Type", "application/json"}},
+				Body:               body,
+				ExpectedStatusCode: testCase.wantStatus,
+			}
+			if testCase.wantStatus != http.StatusNoContent {
+				args.ExpectedProblemDetail = &problem_detail.Detail{Detail: "The redirect URL hostname is not allowed."}
+			}
+			muxTesting.TestArgs(t, args, httpServer.URL)
+
+			if sent := len(fakeSender.Messages) != 0; sent != (testCase.wantStatus == http.StatusNoContent) {
+				t.Errorf("%s: sent %d messages", testCase.name, len(fakeSender.Messages))
+			}
+		})
+	}
+}
+
+// Hosts or domains no redirect could match are refused at the start rather than refusing every link.
+func TestEndpoint_Initialize_AllowedRedirects(t *testing.T) {
+	t.Parallel()
+
+	hosts := generate_endpoint_config.WithAllowedRedirectHosts
+	domains := generate_endpoint_config.WithAllowedRedirectDomains
+
+	testCases := []struct {
+		name      string
+		options   []generate_endpoint_config.Option
+		wantEmpty string
+		wantErr   error
+	}{
+		{name: "a host with a port", options: []generate_endpoint_config.Option{hosts("login.example.com:443")}, wantErr: redirect_allowance.ErrNotHostName},
+		{name: "a domain written as a URL", options: []generate_endpoint_config.Option{domains("https://tenants.example.com")}, wantErr: redirect_allowance.ErrNotHostName},
+		{name: "a wildcard domain", options: []generate_endpoint_config.Option{domains("*.tenants.example.com")}, wantErr: redirect_allowance.ErrNotHostName},
+		// An unset setting, split into nothing.
+		{name: "no host", options: []generate_endpoint_config.Option{hosts()}, wantEmpty: "allowed redirect hosts"},
+		{name: "no host or domain", options: []generate_endpoint_config.Option{hosts(), domains()}, wantEmpty: "allowed redirect hosts"},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			options := append([]generate_endpoint_config.Option{
+				generate_endpoint_config.WithAccountChecker(func(context.Context, string) (bool, error) { return true, nil }),
+			}, testCase.options...)
+			testEndpoint := New(options...)
+			err := testEndpoint.Initialize(&magicLinkTesting.FakeMailSender{}, magicLinkTesting.NewSigner(), magicLinkTesting.MustFromAddress(), magicLinkTesting.MustParseUrl(magicLinkTesting.LinkBaseUrl), magicLinkTesting.Domain)
+			if testCase.wantErr != nil {
+				if !errors.Is(err, testCase.wantErr) {
+					t.Errorf("%s: %v, want %v", testCase.name, err, testCase.wantErr)
+				}
+				return
+			}
+			altshiftTestingCmp.CompareErr(t, err, empty_error.New(testCase.wantEmpty))
 		})
 	}
 }

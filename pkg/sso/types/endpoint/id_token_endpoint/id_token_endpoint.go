@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/altshiftab/authentication_go/pkg/log_options"
+	"github.com/altshiftab/authentication_go/pkg/redirect_allowance"
 	"log/slog"
 	"net/http"
 	"slices"
@@ -32,7 +33,6 @@ import (
 	"github.com/altshiftab/utils_go/pkg/http/mux/types/request_parser/token_header_extractor"
 	"github.com/altshiftab/utils_go/pkg/http/mux/types/request_parser/token_header_extractor/token_header_extractor_config"
 	"github.com/altshiftab/utils_go/pkg/http/mux/types/request_parser/url_allower"
-	"github.com/altshiftab/utils_go/pkg/http/mux/types/request_parser/url_allower/url_allower_config"
 	muxResponse "github.com/altshiftab/utils_go/pkg/http/mux/types/response"
 	"github.com/altshiftab/utils_go/pkg/http/mux/types/response_error"
 	"github.com/altshiftab/utils_go/pkg/http/mux/utils"
@@ -46,7 +46,6 @@ import (
 	"github.com/altshiftab/utils_go/pkg/json/jose/jwt/types/claims/registered_claims"
 	"github.com/altshiftab/utils_go/pkg/json/jose/jwt/types/validator/registered_claims_validator"
 	"github.com/altshiftab/utils_go/pkg/json/jose/jwt/types/validator/setting"
-	altshiftNet "github.com/altshiftab/utils_go/pkg/net"
 	"github.com/altshiftab/utils_go/pkg/schema"
 )
 
@@ -63,6 +62,14 @@ type Endpoint[T provider_claims.ProviderClaims] struct {
 	// ReturnUrlDomain, where set, has the endpoint take an optional "redirect" query parameter
 	// under it; see id_token_endpoint_config.WithReturnUrlDomain.
 	ReturnUrlDomain string
+	// AllowedReturnUrlHosts and AllowedReturnUrlDomains, where either is set, are what the return
+	// URL's host may be in place of every host of ReturnUrlDomain: the hosts exactly, and the
+	// domains with every name under them; see id_token_endpoint_config.WithAllowedReturnUrlHosts.
+	AllowedReturnUrlHosts   []string
+	AllowedReturnUrlDomains []string
+	// RestrictReturnUrlHosts has Initialize refuse an endpoint naming no AllowedReturnUrlHosts or
+	// AllowedReturnUrlDomains, rather than take it to allow every host of ReturnUrlDomain.
+	RestrictReturnUrlHosts bool
 }
 
 // UrlInput is the endpoint's query where it takes a return URL: where the browser goes once signed
@@ -103,16 +110,14 @@ func (p *returnUrlParser) Parse(request *http.Request) (*UrlInput, *response_err
 	return input, nil
 }
 
-func newReturnUrlParser(domain string) *returnUrlParser {
-	query := query_extractor.New[*UrlInput]()
-	return &returnUrlParser{
-		query: query,
-		allower: url_allower.New(
-			query,
-			url_allower_config.WithAllowLocalhost(altshiftNet.IsLocalhost(domain)),
-			url_allower_config.WithAllowedRegisteredDomains([]string{domain}),
-		),
+func newReturnUrlParser(domain string, hosts []string, domains []string, restrict bool) (*returnUrlParser, error) {
+	allowance, err := redirect_allowance.Options(domain, hosts, domains, restrict)
+	if err != nil {
+		return nil, fmt.Errorf("redirect allowance options: %w", err)
 	}
+
+	query := query_extractor.New[*UrlInput]()
+	return &returnUrlParser{query: query, allower: url_allower.New(query, allowance...)}, nil
 }
 
 var idTokenHeaderExtractor = token_header_extractor.New(
@@ -168,7 +173,19 @@ func (e *Endpoint[T]) Initialize(
 
 	takesReturnUrl := e.ReturnUrlDomain != ""
 	if takesReturnUrl {
-		e.UrlParser = adapter.New(newReturnUrlParser(e.ReturnUrlDomain))
+		returnUrlParser, err := newReturnUrlParser(
+			e.ReturnUrlDomain,
+			e.AllowedReturnUrlHosts,
+			e.AllowedReturnUrlDomains,
+			e.RestrictReturnUrlHosts,
+		)
+		if err != nil {
+			return fmt.Errorf("new return url parser: %w", err)
+		}
+		e.UrlParser = adapter.New(returnUrlParser)
+	} else if e.RestrictReturnUrlHosts || len(e.AllowedReturnUrlHosts) > 0 || len(e.AllowedReturnUrlDomains) > 0 {
+		// Hosts to hold a return URL to, on an endpoint that takes none, are a setting gone astray.
+		return altshiftErrors.NewWithTrace(empty_error.New("return url domain"))
 	}
 
 	e.Handler = func(request *http.Request, _ []byte) (*muxResponse.Response, *response_error.ResponseError) {
@@ -400,9 +417,12 @@ func New[T provider_claims.ProviderClaims](path string, options ...id_token_endp
 				Public:       true,
 			},
 		},
-		RequireOrganization: config.RequireOrganization,
-		Log:                 config.Log,
-		ReturnUrlDomain:     config.ReturnUrlDomain,
+		RequireOrganization:     config.RequireOrganization,
+		Log:                     config.Log,
+		ReturnUrlDomain:         config.ReturnUrlDomain,
+		AllowedReturnUrlHosts:   slices.Clone(config.AllowedReturnUrlHosts),
+		AllowedReturnUrlDomains: slices.Clone(config.AllowedReturnUrlDomains),
+		RestrictReturnUrlHosts:  config.RestrictReturnUrlHosts,
 	}, nil
 }
 

@@ -3,6 +3,7 @@ package generate_endpoint_config
 import (
 	"net/mail"
 	"net/url"
+	"slices"
 	"testing"
 	"time"
 
@@ -51,6 +52,8 @@ func TestNew_Options(t *testing.T) {
 		WithMaxBytes(2048),
 		WithMessageBuilder(customBuilder),
 		WithMakeNonce(customNonce),
+		WithAllowedRedirectHosts("login.example.com"),
+		WithAllowedRedirectDomains("tenants.example.com"),
 	)
 
 	if c.Path != "/custom" {
@@ -64,6 +67,22 @@ func TestNew_Options(t *testing.T) {
 	}
 	if c.MaxBytes != 2048 {
 		t.Errorf("MaxBytes: got %d", c.MaxBytes)
+	}
+	if !slices.Equal(c.AllowedRedirectHosts, []string{"login.example.com"}) {
+		t.Errorf("AllowedRedirectHosts: got %q", c.AllowedRedirectHosts)
+	}
+	if !slices.Equal(c.AllowedRedirectDomains, []string{"tenants.example.com"}) {
+		t.Errorf("AllowedRedirectDomains: got %q", c.AllowedRedirectDomains)
+	}
+	if !c.RestrictRedirectHosts {
+		t.Errorf("RestrictRedirectHosts: got false")
+	}
+	if New().RestrictRedirectHosts {
+		t.Errorf("RestrictRedirectHosts by default: got true")
+	}
+	// An unset setting split into nothing still asks for hosts, which the endpoint then refuses.
+	if !New(WithAllowedRedirectHosts()).RestrictRedirectHosts || !New(WithAllowedRedirectDomains()).RestrictRedirectHosts {
+		t.Errorf("RestrictRedirectHosts with none named: got false")
 	}
 	if got := c.MakeNonce(); got != "fixed-nonce" {
 		t.Errorf("MakeNonce(): got %q", got)

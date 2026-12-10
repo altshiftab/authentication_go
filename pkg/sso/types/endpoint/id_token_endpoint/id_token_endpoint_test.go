@@ -3,6 +3,7 @@ package id_token_endpoint
 import (
 	"encoding/base64"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/altshiftab/authentication_go/pkg/redirect_allowance"
 	"github.com/altshiftab/authentication_go/pkg/session/types/authentication_method"
 	"github.com/altshiftab/authentication_go/pkg/session/types/session_manager"
 	ssoTesting "github.com/altshiftab/authentication_go/pkg/sso/testing"
@@ -729,6 +731,8 @@ func TestEndpoint_ReturnUrl(t *testing.T) {
 	testCases := []struct {
 		name          string
 		domain        string
+		hosts         []string
+		domains       []string
 		query         string
 		wantStatus    int
 		wantDetail    string
@@ -760,6 +764,24 @@ func TestEndpoint_ReturnUrl(t *testing.T) {
 			wantErrors: []any{"validation error: unknown parameter: redirect"},
 		},
 		{name: "no domain, and no query", wantStatus: http.StatusNoContent},
+		// A login serving many tenants holds the return URL to its own host and the domain its
+		// tenants' hosts sit under, and to nothing else of the registered domain.
+		{
+			name: "its own host, among hosts and domains", domain: "example.com", hosts: []string{"login.example.com"}, domains: []string{"tenants.example.com"},
+			query: "?redirect=" + url.QueryEscape(returnUrl), wantStatus: http.StatusNoContent, wantReturnUrl: returnUrl,
+		},
+		{
+			name: "a host under a domain", domain: "example.com", hosts: []string{"login.example.com"}, domains: []string{"tenants.example.com"},
+			query: "?redirect=" + url.QueryEscape("https://dd.acme.tenants.example.com/"), wantStatus: http.StatusNoContent, wantReturnUrl: "https://dd.acme.tenants.example.com/",
+		},
+		{
+			name: "a host of the registered domain they leave out", domain: "example.com", hosts: []string{"login.example.com"}, domains: []string{"tenants.example.com"},
+			query: "?redirect=" + url.QueryEscape("https://status.example.com/"), wantStatus: http.StatusBadRequest, wantDetail: "The url hostname does not match any allowed domain.",
+		},
+		{
+			name: "a host under a domain over http", domain: "example.com", hosts: []string{"login.example.com"}, domains: []string{"tenants.example.com"},
+			query: "?redirect=" + url.QueryEscape("http://dd.acme.tenants.example.com/"), wantStatus: http.StatusBadRequest, wantDetail: "The url scheme is not allowed.",
+		},
 	}
 
 	for _, testCase := range testCases {
@@ -774,6 +796,12 @@ func TestEndpoint_ReturnUrl(t *testing.T) {
 			var options []id_token_endpoint_config.Option
 			if testCase.domain != "" {
 				options = append(options, id_token_endpoint_config.WithReturnUrlDomain(testCase.domain))
+			}
+			if testCase.hosts != nil {
+				options = append(options, id_token_endpoint_config.WithAllowedReturnUrlHosts(testCase.hosts...))
+			}
+			if testCase.domains != nil {
+				options = append(options, id_token_endpoint_config.WithAllowedReturnUrlDomains(testCase.domains...))
 			}
 			testEndpoint, err := New[*ssoTesting.ProviderClaims](defaultPath, options...)
 			if err != nil {
@@ -818,6 +846,70 @@ func TestEndpoint_ReturnUrl(t *testing.T) {
 			if got := recorded[0].ReturnUrl; got != testCase.wantReturnUrl {
 				t.Errorf("%s: return url %q, want %q", testCase.name, got, testCase.wantReturnUrl)
 			}
+		})
+	}
+}
+
+// Hosts or domains to hold a return URL to that no URL could match, or on an endpoint that takes no
+// return URL, are refused at the start rather than refusing every sign-in or going unheeded.
+func TestInitialize_AllowedReturnUrls(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name      string
+		options   []id_token_endpoint_config.Option
+		wantEmpty string
+		wantErr   error
+	}{
+		{
+			name:      "an empty host",
+			options:   []id_token_endpoint_config.Option{id_token_endpoint_config.WithReturnUrlDomain("example.com"), id_token_endpoint_config.WithAllowedReturnUrlHosts("")},
+			wantEmpty: "allowed redirect host",
+		},
+		{
+			name:    "a domain with a port",
+			options: []id_token_endpoint_config.Option{id_token_endpoint_config.WithReturnUrlDomain("example.com"), id_token_endpoint_config.WithAllowedReturnUrlDomains("tenants.example.com:443")},
+			wantErr: redirect_allowance.ErrNotHostName,
+		},
+		{
+			name:      "hosts on an endpoint that takes no return URL",
+			options:   []id_token_endpoint_config.Option{id_token_endpoint_config.WithAllowedReturnUrlHosts("login.example.com")},
+			wantEmpty: "return url domain",
+		},
+		{
+			name:      "hosts asked for, none named",
+			options:   []id_token_endpoint_config.Option{id_token_endpoint_config.WithReturnUrlDomain("example.com"), id_token_endpoint_config.WithAllowedReturnUrlHosts(), id_token_endpoint_config.WithAllowedReturnUrlDomains([]string{}...)},
+			wantEmpty: "allowed redirect hosts",
+		},
+		{
+			name:      "hosts asked for, none named, on an endpoint that takes no return URL",
+			options:   []id_token_endpoint_config.Option{id_token_endpoint_config.WithAllowedReturnUrlHosts()},
+			wantEmpty: "return url domain",
+		},
+		{
+			name:    "a wildcard domain",
+			options: []id_token_endpoint_config.Option{id_token_endpoint_config.WithReturnUrlDomain("example.com"), id_token_endpoint_config.WithAllowedReturnUrlDomains("*.tenants.example.com")},
+			wantErr: redirect_allowance.ErrNotHostName,
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			testEndpoint, err := New[*ssoTesting.ProviderClaims](defaultPath, testCase.options...)
+			if err != nil {
+				t.Fatalf("%s: new endpoint: %v", testCase.name, err)
+			}
+
+			err = testEndpoint.Initialize(idTokenAuthenticator, sessionManager, testAudience, testIssuers)
+			if testCase.wantErr != nil {
+				if !errors.Is(err, testCase.wantErr) {
+					t.Errorf("%s: %v, want %v", testCase.name, err, testCase.wantErr)
+				}
+				return
+			}
+			altshiftTestingCmp.CompareErr(t, err, empty_error.New(testCase.wantEmpty))
 		})
 	}
 }

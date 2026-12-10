@@ -24,10 +24,9 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
-	"strings"
 	"time"
 
-	"github.com/altshiftab/authentication_go/pkg/redirect_scheme"
+	"github.com/altshiftab/authentication_go/pkg/redirect_allowance"
 	"github.com/altshiftab/authentication_go/pkg/session/types/authentication_method"
 	"github.com/altshiftab/authentication_go/pkg/session/types/authorizer_request_parser"
 	"github.com/altshiftab/authentication_go/pkg/session/types/navigation_refresh_handler/navigation_refresh_handler_config"
@@ -37,6 +36,8 @@ import (
 	"github.com/altshiftab/utils_go/pkg/errors/types/empty_error"
 	"github.com/altshiftab/utils_go/pkg/errors/types/nil_error"
 	"github.com/altshiftab/utils_go/pkg/http/mux/types/endpoint"
+	"github.com/altshiftab/utils_go/pkg/http/mux/types/request_parser/url_allower"
+	"github.com/altshiftab/utils_go/pkg/http/mux/types/request_parser/url_allower/url_allower_config"
 	muxResponse "github.com/altshiftab/utils_go/pkg/http/mux/types/response"
 	"github.com/altshiftab/utils_go/pkg/http/mux/types/response_error"
 	altshiftNet "github.com/altshiftab/utils_go/pkg/net"
@@ -49,13 +50,40 @@ const (
 	locationHeaderName     = "Location"
 )
 
-// redirectUrl accepts a redirect target only if it is on the site the session cookie is scoped to.
-// The cookie is what is being handed back, so anywhere it would not be sent is somewhere this has
-// no business sending the browser -- and a parameter that is followed unchecked is an open
-// redirect. The scheme is held to https, or to http on this machine where the cookie is scoped to
+// redirectAllowance is where a renewed session may be sent on to. By default that is the site the
+// session cookie is scoped to: the cookie is what is being handed back, so anywhere it would not be
+// sent is somewhere this has no business sending the browser -- and a parameter that is followed
+// unchecked is an open redirect. Where the config names hosts or domains, it is those alone. Either
+// way the scheme is held to https, or to http on this machine where the cookie is scoped to
 // localhost: a host can be read out of a "javascript:" URL as well as any, and plain http hands the
 // renewed session's page to anyone on the path.
-func redirectUrl(value string, cookieDomain string) (*url.URL, error) {
+func redirectAllowance(
+	cookieDomain string,
+	config *navigation_refresh_handler_config.Config,
+) (*url_allower_config.Config, error) {
+	if config == nil {
+		return nil, altshiftErrors.NewWithTrace(nil_error.New("navigation refresh handler config"))
+	}
+
+	hosts := config.AllowedRedirectHosts
+	domains := config.AllowedRedirectDomains
+	if !config.RestrictRedirectHosts && len(hosts) == 0 && len(domains) == 0 {
+		return url_allower_config.New(
+			url_allower_config.WithAllowLocalhost(altshiftNet.IsLocalhost(cookieDomain)),
+			url_allower_config.WithAllowedDomainsAndSubdomains([]string{cookieDomain}),
+		), nil
+	}
+
+	options, err := redirect_allowance.Options(cookieDomain, hosts, domains, true)
+	if err != nil {
+		return nil, fmt.Errorf("redirect allowance options: %w", err)
+	}
+	return url_allower_config.New(options...), nil
+}
+
+// redirectUrl is the redirect target where the allowance allows it, and nil where there is none or
+// it does not.
+func redirectUrl(value string, allowance *url_allower_config.Config) (*url.URL, error) {
 	if value == "" {
 		return nil, nil
 	}
@@ -65,14 +93,7 @@ func redirectUrl(value string, cookieDomain string) (*url.URL, error) {
 		return nil, altshiftErrors.NewWithTrace(fmt.Errorf("url parse: %w", err), value)
 	}
 
-	if !redirect_scheme.Allowed(parsedUrl, altshiftNet.IsLocalhost(cookieDomain)) {
-		return nil, nil
-	}
-
-	// Hosts are compared case insensitively, a host being case insensitive; the parsed URL carries
-	// whatever case it arrived in.
-	host := strings.ToLower(parsedUrl.Hostname())
-	if host != cookieDomain && !strings.HasSuffix(host, "."+cookieDomain) {
+	if url_allower.Validate(parsedUrl, allowance) != nil {
 		return nil, nil
 	}
 
@@ -126,6 +147,11 @@ func New(
 		return nil, altshiftErrors.NewWithTrace(nil_error.New("select refresh authentication"))
 	}
 
+	allowance, err := redirectAllowance(cookieDomain, config)
+	if err != nil {
+		return nil, fmt.Errorf("redirect allowance: %w", err)
+	}
+
 	return func(request *http.Request, _ []byte) (*muxResponse.Response, *response_error.ResponseError) {
 		if request == nil {
 			return nil, nil
@@ -143,7 +169,7 @@ func New(
 			return nil, nil
 		}
 
-		parsedRedirectUrl, err := redirectUrl(requestUrl.Query().Get(redirectParameterName), cookieDomain)
+		parsedRedirectUrl, err := redirectUrl(requestUrl.Query().Get(redirectParameterName), allowance)
 		if err != nil || parsedRedirectUrl == nil {
 			// There is nowhere to send the browser, so the page is the right answer. A parameter
 			// that does not parse is the visitor's to fix, not something to fail the page over.
@@ -235,14 +261,16 @@ func New(
 
 		// Answering with a status takes the request from the page, which is what makes this a
 		// redirect rather than a sign-in form. The renewed cookie rides along in the headers the
-		// refresh produced.
+		// refresh produced, copied rather than appended to, which would write into its array.
 		return &muxResponse.Response{
 			StatusCode: http.StatusSeeOther,
-			Headers: append(
+			Headers: slices.Concat(
 				refreshResponse.Headers,
-				&muxResponse.HeaderEntry{
-					Name:  locationHeaderName,
-					Value: altshiftStrings.HexEscapeNonASCII(parsedRedirectUrl.String()),
+				[]*muxResponse.HeaderEntry{
+					{
+						Name:  locationHeaderName,
+						Value: altshiftStrings.HexEscapeNonASCII(parsedRedirectUrl.String()),
+					},
 				},
 			),
 		}, nil

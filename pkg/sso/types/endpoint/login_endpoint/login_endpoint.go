@@ -18,15 +18,14 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/base64"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/altshiftab/authentication_go/pkg/database/types/oauth_flow"
+	"github.com/altshiftab/authentication_go/pkg/redirect_allowance"
 	"github.com/altshiftab/authentication_go/pkg/redirect_scheme"
 	"github.com/altshiftab/authentication_go/pkg/sso/nonce"
 	"github.com/altshiftab/authentication_go/pkg/sso/types/endpoint/login_endpoint/login_endpoint_config"
@@ -39,7 +38,6 @@ import (
 	"github.com/altshiftab/utils_go/pkg/http/mux/types/request_parser/adapter"
 	"github.com/altshiftab/utils_go/pkg/http/mux/types/request_parser/query_extractor"
 	"github.com/altshiftab/utils_go/pkg/http/mux/types/request_parser/url_allower"
-	"github.com/altshiftab/utils_go/pkg/http/mux/types/request_parser/url_allower/url_allower_config"
 	muxResponse "github.com/altshiftab/utils_go/pkg/http/mux/types/response"
 	"github.com/altshiftab/utils_go/pkg/http/mux/types/response_error"
 	muxUtils "github.com/altshiftab/utils_go/pkg/http/mux/utils"
@@ -52,9 +50,10 @@ import (
 	altshiftReflect "github.com/altshiftab/utils_go/pkg/reflect"
 )
 
-// ErrNotHostName is an allowed redirect host that is not a host name alone: one with a port, a
-// scheme or a path, which no URL's host is compared as.
-var ErrNotHostName = errors.New("not a host name")
+// ErrNotHostName is an allowed redirect host or domain that is not a host name alone: one with a
+// port, a scheme or a path, which no URL's host is compared as. It is redirect_allowance's, which
+// decides it.
+var ErrNotHostName = redirect_allowance.ErrNotHostName
 
 func makeCodeVerifier() (string, error) {
 	challenge := make([]byte, 96)
@@ -88,11 +87,13 @@ type Endpoint struct {
 	OauthFlowDuration  time.Duration
 	// Nonce has the authorization request carry a nonce derived from the flow's code verifier.
 	Nonce bool
-	// AllowedRedirectHosts, where set, are the only hosts the browser may be sent to once signed
-	// in, in place of every host of the domain the endpoint is initialized with.
-	AllowedRedirectHosts []string
-	// RestrictRedirectHosts has Initialize refuse an endpoint naming no AllowedRedirectHosts, rather
-	// than take it to allow every host of the domain.
+	// AllowedRedirectHosts and AllowedRedirectDomains, where either is set, are where the browser
+	// may be sent once signed in, in place of every host of the domain the endpoint is initialized
+	// with: the hosts exactly, and the domains with every name under them.
+	AllowedRedirectHosts   []string
+	AllowedRedirectDomains []string
+	// RestrictRedirectHosts has Initialize refuse an endpoint naming no AllowedRedirectHosts or
+	// AllowedRedirectDomains, rather than take it to allow every host of the domain.
 	RestrictRedirectHosts bool
 
 	makeState        func() (string, error)
@@ -119,34 +120,18 @@ func (e *Endpoint) Initialize(domain string, oauthConfig *altshiftOauth2Config.C
 
 	allowLocalhost := altshiftNet.IsLocalhost(domain)
 
-	// The allower admits a URL whose host is of an allowed registered domain or is an allowed host,
-	// so the hosts replace the domain rather than join it.
-	allowedRedirects := url_allower_config.WithAllowedRegisteredDomains([]string{domain})
-	if e.RestrictRedirectHosts && len(e.AllowedRedirectHosts) == 0 {
-		return altshiftErrors.NewWithTrace(empty_error.New("allowed redirect hosts"))
-	}
-	if len(e.AllowedRedirectHosts) > 0 {
-		// The allower compares a URL's host lower-cased and without its port, so a host is named so.
-		hosts := make([]string, 0, len(e.AllowedRedirectHosts))
-		for _, host := range e.AllowedRedirectHosts {
-			if host == "" {
-				return altshiftErrors.NewWithTrace(empty_error.New("allowed redirect host"))
-			}
-			if strings.ContainsAny(host, ":/?#@[] \t") {
-				return altshiftErrors.NewWithTrace(fmt.Errorf("%w: %q", ErrNotHostName, host))
-			}
-			hosts = append(hosts, strings.ToLower(host))
-		}
-		allowedRedirects = url_allower_config.WithAllowedDomains(hosts)
+	// The hosts and domains, where named, replace the domain rather than join it.
+	allowedRedirects, err := redirect_allowance.Options(
+		domain,
+		e.AllowedRedirectHosts,
+		e.AllowedRedirectDomains,
+		e.RestrictRedirectHosts,
+	)
+	if err != nil {
+		return fmt.Errorf("redirect allowance options: %w", err)
 	}
 
-	e.UrlParser = adapter.New(
-		url_allower.New(
-			query_extractor.New[*UrlInput](),
-			url_allower_config.WithAllowLocalhost(allowLocalhost),
-			allowedRedirects,
-		),
-	)
+	e.UrlParser = adapter.New(url_allower.New(query_extractor.New[*UrlInput](), allowedRedirects...))
 
 	e.Handler = func(request *http.Request, body []byte) (*muxResponse.Response, *response_error.ResponseError) {
 		ctx := request.Context()
@@ -302,12 +287,13 @@ func New(path, callbackPath string, options ...login_endpoint_config.Option) (*E
 				},
 			},
 		},
-		CallbackCookieName:    config.CallbackCookieName,
-		CallbackPath:          callbackPath,
-		OauthFlowDuration:     config.OauthFlowDuration,
-		Nonce:                 config.Nonce,
-		AllowedRedirectHosts:  slices.Clone(config.AllowedRedirectHosts),
-		RestrictRedirectHosts: config.RestrictRedirectHosts,
+		CallbackCookieName:     config.CallbackCookieName,
+		CallbackPath:           callbackPath,
+		OauthFlowDuration:      config.OauthFlowDuration,
+		Nonce:                  config.Nonce,
+		AllowedRedirectHosts:   slices.Clone(config.AllowedRedirectHosts),
+		AllowedRedirectDomains: slices.Clone(config.AllowedRedirectDomains),
+		RestrictRedirectHosts:  config.RestrictRedirectHosts,
 
 		makeState:        makeState,
 		makeCodeVerifier: makeCodeVerifier,

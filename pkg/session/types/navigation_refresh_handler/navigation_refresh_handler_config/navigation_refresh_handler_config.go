@@ -23,6 +23,14 @@ type Config struct {
 	SessionDuration             time.Duration
 	RedirectParameterName       string
 	SelectRefreshAuthentication func(ctx context.Context, id string, database *sql.DB) (*authenticationPkg.Authentication, error)
+	// AllowedRedirectHosts and AllowedRedirectDomains, where either is set, are where a renewed
+	// session may be sent on to in place of every host under the session cookie's domain: the hosts
+	// exactly, and the domains with every name under them. Empty by default.
+	AllowedRedirectHosts   []string
+	AllowedRedirectDomains []string
+	// RestrictRedirectHosts is a config WithAllowedRedirectHosts or WithAllowedRedirectDomains was
+	// given, whose hosts or domains the handler then holds to be named even where none are.
+	RestrictRedirectHosts bool
 }
 
 type Option func(*Config)
@@ -55,5 +63,30 @@ func WithRedirectParameterName(redirectParameterName string) Option {
 func WithSelectRefreshAuthentication(selectRefreshAuthentication func(ctx context.Context, id string, database *sql.DB) (*authenticationPkg.Authentication, error)) Option {
 	return func(config *Config) {
 		config.SelectRefreshAuthentication = selectRefreshAuthentication
+	}
+}
+
+// WithAllowedRedirectHosts holds the targets a renewed session is sent on to: these hosts exactly,
+// beside any domains WithAllowedRedirectDomains names, in place of every host under the session
+// cookie's domain. A service whose cookie domain is shared with what its sign-in must not lead to
+// names the same hosts here as it does for the sign-in's start
+// (login_endpoint_config.WithAllowedRedirectHosts): the sign-in page this is attached to is a way
+// out as much as the sign-in is. A target outside them is not followed, and the page is served.
+// The handler refuses to start with no hosts or domains named, so that a list read from an unset
+// setting does not open the cookie's domain up again.
+func WithAllowedRedirectHosts(hosts ...string) Option {
+	return func(config *Config) {
+		config.AllowedRedirectHosts = hosts
+		config.RestrictRedirectHosts = true
+	}
+}
+
+// WithAllowedRedirectDomains holds the targets a renewed session is sent on to: these domains and
+// every name under them, beside any hosts WithAllowedRedirectHosts names; see
+// WithAllowedRedirectHosts.
+func WithAllowedRedirectDomains(domains ...string) Option {
+	return func(config *Config) {
+		config.AllowedRedirectDomains = domains
+		config.RestrictRedirectHosts = true
 	}
 }
