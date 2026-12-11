@@ -28,7 +28,7 @@ func TestMain(m *testing.M) {
 func newAuthentication(t *testing.T, db *sql.DB) string {
 	t.Helper()
 
-	account, err := apiKeyTesting.InsertAccount(t.Context(), db, strings.ToLower(rand.Text())+"@example.test", "")
+	account, err := apiKeyTesting.InsertAccount(t.Context(), db, strings.ToLower(rand.Text())+"@example.test")
 	if err != nil {
 		t.Fatalf("insert account: %v", err)
 	}
@@ -364,7 +364,7 @@ func TestInsertAuthenticationWithDetails(t *testing.T) {
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 
-			account, err := apiKeyTesting.InsertAccount(t.Context(), db, strings.ToLower(rand.Text())+"@example.test", "")
+			account, err := apiKeyTesting.InsertAccount(t.Context(), db, strings.ToLower(rand.Text())+"@example.test")
 			if err != nil {
 				t.Fatalf("%s: insert account: %v", testCase.name, err)
 			}

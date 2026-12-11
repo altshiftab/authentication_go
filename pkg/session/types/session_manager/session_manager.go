@@ -68,8 +68,8 @@ type Manager struct {
 	// ClearOwnCookie has the responses that end this browser's session expire CookieName alone,
 	// rather than clear every cookie of the site; see session_manager_config.WithClearOwnCookie.
 	ClearOwnCookie bool
-	// Tenant is the tenant every session is minted for, where the service fixes one; nil takes each
-	// account's tenant.
+	// Tenant is the tenant every session is minted for, where the service has one; nil mints them
+	// for no tenant.
 	Tenant *tenant.Tenant
 	// RecordAuthenticationDetails records the details of each sign-in with its authentication; see
 	// session_manager_config.WithRecordAuthenticationDetails.
@@ -283,13 +283,7 @@ func (m *Manager) CreateSession(
 		}
 	}
 
-	sessionTenant, err := tenant.Of(m.Tenant, account)
-	if err != nil {
-		return nil, &response_error.ResponseError{
-			ServerError: altshiftErrors.New(fmt.Errorf("tenant of: %w", err)),
-		}
-	}
-	authorizedParty := sessionTenant.AuthorizedParty()
+	authorizedParty := m.Tenant.AuthorizedParty()
 
 	if account.Locked {
 		return nil, &response_error.ResponseError{
@@ -581,16 +575,10 @@ func (m *Manager) RefreshSession(
 			ServerError: altshiftErrors.NewWithTrace(nil_error.New("new session token claims")),
 		}
 	}
-	// The tenant is read again, as the roles are, rather than kept from the session renewed: the fixed
-	// one of a login serving one tenant, and otherwise the one the account belongs to now. A session
-	// from before the tenant was fixed, from under another, or of an account since moved to another
-	// tenant or to none, is not renewed for the tenant it named.
-	sessionTenant, err := tenant.Of(m.Tenant, authentication.Account)
-	if err != nil {
-		return nil, &response_error.ResponseError{
-			ServerError: altshiftErrors.New(fmt.Errorf("tenant of: %w", err)),
-		}
-	}
+	// The tenant is the service's, as the roles are the account's now, rather than kept from the
+	// session renewed: a session from before the service had its tenant, or from under another, is
+	// not renewed for the tenant it named.
+	sessionTenant := m.Tenant
 	newSessionTokenClaims.AuthorizedParty = sessionTenant.AuthorizedParty()
 	newSessionToken.TenantId = ""
 	newSessionToken.TenantName = ""
@@ -783,13 +771,7 @@ func (m *Manager) MintToken(
 		}
 	}
 
-	sessionTenant, err := tenant.Of(m.Tenant, account)
-	if err != nil {
-		return nil, "", &response_error.ResponseError{
-			ServerError: altshiftErrors.New(fmt.Errorf("tenant of: %w", err)),
-		}
-	}
-	authorizedParty := sessionTenant.AuthorizedParty()
+	authorizedParty := m.Tenant.AuthorizedParty()
 
 	sessionExpiresAt := altshiftTime.Min(new(time.Now().Add(sessionDuration)), authenticationExpiresAt)
 	if sessionExpiresAt == nil {

@@ -28,11 +28,11 @@ func TestEndpoint_RefreshPool(t *testing.T) {
 	t.Parallel()
 
 	db := apiKeyTesting.Db(t)
-	active, err := apiKeyTesting.InsertAccount(t.Context(), db, apiKeyTesting.Unique("account@example.test"), "")
+	active, err := apiKeyTesting.InsertAccount(t.Context(), db, apiKeyTesting.Unique("account@example.test"))
 	if err != nil {
 		t.Fatalf("insert account: %v", err)
 	}
-	locked, err := apiKeyTesting.InsertAccount(t.Context(), db, apiKeyTesting.Unique("account@example.test"), "")
+	locked, err := apiKeyTesting.InsertAccount(t.Context(), db, apiKeyTesting.Unique("account@example.test"))
 	if err != nil {
 		t.Fatalf("insert account: %v", err)
 	}

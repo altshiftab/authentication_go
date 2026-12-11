@@ -218,9 +218,9 @@ func WithSessionCookieOptions(sessionCookieOptions ...session_cookie_config.Opti
 	}
 }
 
-// WithTenant fixes the tenant every session is minted for, whatever tenant the account has: a
-// login serving one tenant alone, whose accounts are that tenant's members. session_manager.New
-// refuses an id or a name left empty, and an id with a colon in it.
+// WithTenant sets the tenant every session is minted for: a login serving one tenant alone, whose
+// accounts are that tenant's members. Without it, sessions are minted for no tenant.
+// session_manager.New refuses an id or a name left empty, and an id with a colon in it.
 func WithTenant(id string, name string) Option {
 	return func(config *Config) {
 		config.TenantId = id

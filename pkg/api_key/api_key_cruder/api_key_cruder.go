@@ -25,7 +25,6 @@ import (
 	apiKeyTypes "github.com/altshiftab/authentication_go/pkg/api_key/types"
 	accountPkg "github.com/altshiftab/authentication_go/pkg/database/types/account"
 	authenticationPkg "github.com/altshiftab/authentication_go/pkg/database/types/authentication"
-	tenantPkg "github.com/altshiftab/authentication_go/pkg/database/types/tenant"
 	altshiftContext "github.com/altshiftab/utils_go/pkg/context"
 	"github.com/altshiftab/utils_go/pkg/database/sql/postgres"
 	altshiftErrors "github.com/altshiftab/utils_go/pkg/errors"
@@ -577,13 +576,13 @@ func insertAuthenticationForKey(
 	return authenticationId, createdAt, nil
 }
 
-// The account a token is minted for, with what the claims need: the address it is addressed to, the
-// roles it carries and the organisation it belongs to.
+// The account a token is minted for, with what the claims need: the address it is addressed to and
+// the roles it carries.
 func selectAccount(ctx context.Context, transaction *sql.Tx, accountId string) (*accountPkg.Account, error) {
 	row := transaction.QueryRowContext(
 		ctx,
-		`SELECT a.id, a.email_address, a.locked, t.id, t.name, COALESCE(a.roles, '{}'::text[])
-		 FROM account a LEFT JOIN tenant t ON t.id = a.customer
+		`SELECT a.id, a.email_address, a.locked, COALESCE(a.roles, '{}'::text[])
+		 FROM account a
 		 WHERE a.id = $1;`,
 		accountId,
 	)
@@ -592,16 +591,12 @@ func selectAccount(ctx context.Context, transaction *sql.Tx, accountId string) (
 	}
 
 	var account accountPkg.Account
-	var tenantId sql.NullString
-	var tenantName sql.NullString
 	var roles []string
 
 	err := row.Scan(
 		&account.Id,
 		&account.EmailAddress,
 		&account.Locked,
-		&tenantId,
-		&tenantName,
 		postgres.TextArrayScanner{Target: &roles},
 	)
 	if err != nil {
@@ -609,9 +604,6 @@ func selectAccount(ctx context.Context, transaction *sql.Tx, accountId string) (
 	}
 
 	account.Roles = roles
-	if tenantId.Valid {
-		account.Tenant = &tenantPkg.Tenant{Id: tenantId.String, Name: tenantName.String}
-	}
 
 	return &account, nil
 }

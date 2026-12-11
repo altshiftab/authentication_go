@@ -1,5 +1,6 @@
-// Package tenant is the table of the tenants a login serving every tenant signs accounts in for,
-// which an account belongs to by naming one.
+// Package tenant is a tenant by its id and name: the table of them a service keeps where it lists
+// the tenants it serves, and what an account names as its own where a service answers for a
+// tenant's accounts.
 package tenant
 
 type Tenant struct {

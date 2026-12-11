@@ -162,7 +162,7 @@ func (c *assertingClient) assert(t *testing.T, jti string, changes map[string]an
 func newAccount(t *testing.T, db *sql.DB, emailAddress string, roles ...string) *apiKeyTesting.Account {
 	t.Helper()
 
-	account, err := apiKeyTesting.InsertAccount(t.Context(), db, emailAddress, "", roles...)
+	account, err := apiKeyTesting.InsertAccount(t.Context(), db, emailAddress, roles...)
 	if err != nil {
 		t.Fatalf("insert account: %v", err)
 	}

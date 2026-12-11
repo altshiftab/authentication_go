@@ -33,9 +33,7 @@ func TestSchema(t *testing.T) {
 		name string
 		want string
 	}{
-		{name: "pgcrypto", want: "CREATE EXTENSION IF NOT EXISTS pgcrypto;"},
 		{name: "citext", want: "CREATE EXTENSION IF NOT EXISTS citext;"},
-		{name: "tenant", want: "CREATE TABLE tenant ("},
 		{name: "account", want: "CREATE TABLE account ("},
 		{name: "authentication", want: "CREATE TABLE authentication ("},
 		{name: "api_key", want: "CREATE TABLE api_key ("},
@@ -57,6 +55,14 @@ func TestSchema(t *testing.T) {
 				t.Errorf("%q appears %d times in the schema, want once", testCase.want, count)
 			}
 		})
+	}
+
+	// An account belongs to a tenant by being in its login's database, not by a column naming one,
+	// and a service's own tenant table is the service's to declare.
+	for _, unwanted := range []string{"customer", "CREATE TABLE tenant ("} {
+		if strings.Contains(schema, unwanted) {
+			t.Errorf("%q is in the schema.", unwanted)
+		}
 	}
 }
 
@@ -194,73 +200,57 @@ func TestInsertRefuses(t *testing.T) {
 
 	ctx := t.Context()
 
-	if _, err := InsertTenant(ctx, nil, "a tenant"); err == nil {
-		t.Error("A tenant was inserted into no database.")
-	}
-	if _, err := InsertAccount(ctx, nil, "a@example.com", ""); err == nil {
+	if _, err := InsertAccount(ctx, nil, "a@example.com"); err == nil {
 		t.Error("An account was inserted into no database.")
 	}
 	if _, err := (&Account{}).ActiveSession(ctx, nil); err == nil {
 		t.Error("A sign-in was inserted into no database.")
 	}
 
-	_, err := InsertAccount(ctx, &sql.DB{}, "", "")
+	_, err := InsertAccount(ctx, &sql.DB{}, "")
 	altshiftTestingCmp.CompareErr(t, err, empty_error.New("email address"))
 
-	_, err = InsertTenant(ctx, &sql.DB{}, "")
-	altshiftTestingCmp.CompareErr(t, err, empty_error.New("name"))
-
-	_, err = InsertTenant(ctx, nil, "a tenant")
+	_, err = InsertAccount(ctx, nil, "a@example.com")
 	altshiftTestingCmp.CompareErr(t, err, nil_error.New("sql db"))
 }
 
-// What the tests insert is what the tables then hold, with the tenant joined where there is one.
+// What the tests insert is what the tables then hold.
 func TestInsertAccount(t *testing.T) {
 	t.Parallel()
 
 	db := Db(t)
 	ctx := t.Context()
 
-	tenantId, err := InsertTenant(ctx, db, Unique("Example"))
-	if err != nil {
-		t.Fatalf("insert tenant: %v", err)
-	}
-
 	testCases := []struct {
 		name         string
 		emailAddress string
-		tenantId     string
 		roles        []string
 	}{
-		{name: "with a tenant and roles", emailAddress: Unique("tenant@example.com"), tenantId: tenantId, roles: []string{"admin", "user"}},
-		{name: "with neither", emailAddress: Unique("alone@example.com")},
+		{name: "with roles", emailAddress: Unique("roles@example.com"), roles: []string{"admin", "user"}},
+		{name: "with none", emailAddress: Unique("alone@example.com")},
 	}
 
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 
-			account, err := InsertAccount(ctx, db, testCase.emailAddress, testCase.tenantId, testCase.roles...)
+			account, err := InsertAccount(ctx, db, testCase.emailAddress, testCase.roles...)
 			if err != nil {
 				t.Fatalf("insert account: %v", err)
 			}
 
 			var emailAddress string
-			var tenant sql.NullString
 			var roles string
 			if err := db.QueryRowContext(
 				ctx,
-				`SELECT email_address, customer, array_to_string(roles, ',') FROM account WHERE id = $1;`,
+				`SELECT email_address, array_to_string(roles, ',') FROM account WHERE id = $1;`,
 				account.Id,
-			).Scan(&emailAddress, &tenant, &roles); err != nil {
+			).Scan(&emailAddress, &roles); err != nil {
 				t.Fatalf("select account: %v", err)
 			}
 
 			if emailAddress != testCase.emailAddress {
 				t.Errorf("email address: got %q", emailAddress)
-			}
-			if tenant.String != testCase.tenantId {
-				t.Errorf("tenant: got %q, want %q", tenant.String, testCase.tenantId)
 			}
 			if roles != strings.Join(testCase.roles, ",") {
 				t.Errorf("roles: got %q, want %v", roles, testCase.roles)
@@ -295,10 +285,10 @@ func TestInsertAccountTwice(t *testing.T) {
 	ctx := t.Context()
 
 	emailAddress := Unique("twice@example.com")
-	if _, err := InsertAccount(ctx, db, emailAddress, ""); err != nil {
+	if _, err := InsertAccount(ctx, db, emailAddress); err != nil {
 		t.Fatalf("insert account: %v", err)
 	}
-	if _, err := InsertAccount(ctx, db, strings.ToUpper(emailAddress), ""); err == nil {
+	if _, err := InsertAccount(ctx, db, strings.ToUpper(emailAddress)); err == nil {
 		t.Error("Two accounts were made with one address.")
 	}
 }
@@ -322,8 +312,8 @@ func TestNewDatabase(t *testing.T) {
 	).Scan(&tables); err != nil {
 		t.Fatalf("count tables: %v", err)
 	}
-	if tables != 13 {
-		t.Errorf("got %d tables, want 13", tables)
+	if tables != 12 {
+		t.Errorf("got %d tables, want 12", tables)
 	}
 
 	if err := database.Close(); err != nil {

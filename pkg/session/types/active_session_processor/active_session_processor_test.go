@@ -76,16 +76,15 @@ func makeToken() *session_token.Token {
 	}
 }
 
-// An authentication that stands: not ended, not expired, its account unlocked, still an admin in
-// the same tenant.
+// An authentication that stands: not ended, not expired, its account unlocked, still an admin. Its
+// account names no tenant, as an account in a login's database never does.
 func makeAuthentication() *authenticationPkg.Authentication {
 	return &authenticationPkg.Authentication{
 		Id:        authenticationId,
 		ExpiresAt: new(time.Now().Add(time.Hour)),
 		Account: &accountPkg.Account{
-			Id:     accountId,
-			Roles:  []string{adminRole},
-			Tenant: &tenant.Tenant{Id: tenantId, Name: tenantName},
+			Id:    accountId,
+			Roles: []string{adminRole},
 		},
 	}
 }
@@ -188,11 +187,13 @@ func TestProcessor_Process(t *testing.T) {
 	}
 
 	testCases := []struct {
-		name           string
-		cancelled      bool
-		nilToken       bool
-		authorizer     *authorizer_request_parser.Parser
-		options        []active_session_processor_config.Option
+		name       string
+		cancelled  bool
+		nilToken   bool
+		authorizer *authorizer_request_parser.Parser
+		options    []active_session_processor_config.Option
+		// noTenant leaves the processor without the tenant the token was minted for.
+		noTenant       bool
 		token          *session_token.Token
 		authentication func(*authenticationPkg.Authentication)
 		selectErr      error
@@ -209,14 +210,23 @@ func TestProcessor_Process(t *testing.T) {
 			wantTenant: tenantId,
 		},
 		{
-			name: "roles and tenant are taken from the account",
+			name: "roles are taken from the account",
 			authentication: func(authentication *authenticationPkg.Authentication) {
 				authentication.Account.Roles = []string{otherRole, adminRole}
-				authentication.Account.Tenant = &tenant.Tenant{Id: "new-tenant-id", Name: "new-tenant-name"}
 			},
 			wantPass:   true,
 			wantRoles:  []string{otherRole, adminRole},
-			wantTenant: "new-tenant-id",
+			wantTenant: tenantId,
+		},
+		{
+			// The tenant is the service's: a tenant the account were given in memory is not read.
+			name: "the account's own tenant is not read",
+			authentication: func(authentication *authenticationPkg.Authentication) {
+				authentication.Account.Tenant = &tenant.Tenant{Id: "other-tenant-id", Name: "other"}
+			},
+			wantPass:   true,
+			wantRoles:  []string{adminRole},
+			wantTenant: tenantId,
 		},
 		{
 			name: "super admin role admits without the allowed role",
@@ -256,50 +266,36 @@ func TestProcessor_Process(t *testing.T) {
 			wantStatus: http.StatusForbidden,
 		},
 		{
-			name:       "tenant changed",
-			authorizer: tenantAuthorizer,
-			authentication: func(authentication *authenticationPkg.Authentication) {
-				authentication.Account.Tenant = &tenant.Tenant{Id: "other-tenant-id", Name: "other"}
-			},
-			wantStatus: http.StatusForbidden,
-		},
-		{
-			// A login serving one tenant alone: its accounts carry no tenant, and the tenant it
-			// is configured with is what its tenant-restricted authorizer is asked about.
-			name:       "a fixed tenant for an account of no tenant",
+			// A login serving one tenant: the tenant it is configured with is what its
+			// tenant-restricted authorizer is asked about.
+			name:       "the configured tenant is the one asked about",
 			authorizer: fixedTenantAuthorizer,
-			options:    withFixedTenant,
-			authentication: func(authentication *authenticationPkg.Authentication) {
-				authentication.Account.Tenant = nil
-			},
-			wantPass:   true,
-			wantRoles:  []string{adminRole},
-			wantTenant: fixedTenantId,
-		},
-		{
-			name:       "a fixed tenant over the account's tenant",
 			options:    withFixedTenant,
 			wantPass:   true,
 			wantRoles:  []string{adminRole},
 			wantTenant: fixedTenantId,
 		},
 		{
-			// Without the fixed tenant, the same account has none, which the authorizer refuses:
-			// what the processor of a tenant login would do if it were not given the tenant.
-			name:       "no fixed tenant for an account of no tenant",
-			authorizer: fixedTenantAuthorizer,
-			authentication: func(authentication *authenticationPkg.Authentication) {
-				authentication.Account.Tenant = nil
-			},
+			name:       "an authorizer restricted to another tenant",
+			authorizer: tenantAuthorizer,
+			options:    withFixedTenant,
 			wantStatus: http.StatusForbidden,
 		},
 		{
-			name:       "tenant removed",
+			// A login configured with no tenant takes its accounts to be of none, which an
+			// authorizer restricted to a tenant refuses: what the processor of a tenant login
+			// would do if it were not given its tenant.
+			name:       "no tenant where the authorizer is restricted to one",
 			authorizer: tenantAuthorizer,
-			authentication: func(authentication *authenticationPkg.Authentication) {
-				authentication.Account.Tenant = nil
-			},
+			noTenant:   true,
 			wantStatus: http.StatusForbidden,
+		},
+		{
+			// A login serving no one tenant, whose accounts are of none.
+			name:      "no tenant where the authorizer asks for none",
+			noTenant:  true,
+			wantPass:  true,
+			wantRoles: []string{adminRole},
 		},
 		{
 			name:       "absent authentication",
@@ -352,18 +348,15 @@ func TestProcessor_Process(t *testing.T) {
 				authentication = nil
 			}
 
-			processor, err := New(
-				authorizer,
-				altshiftSqlTesting.NewDb(),
-				append(
-					[]active_session_processor_config.Option{
-						active_session_processor_config.WithSelectAuthentication(
-							selectReturning(authentication, testCase.selectErr),
-						),
-					},
-					testCase.options...,
-				)...,
-			)
+			options := []active_session_processor_config.Option{
+				active_session_processor_config.WithSelectAuthentication(
+					selectReturning(authentication, testCase.selectErr),
+				),
+			}
+			if !testCase.noTenant {
+				options = append(options, active_session_processor_config.WithTenant(tenantId, tenantName))
+			}
+			processor, err := New(authorizer, altshiftSqlTesting.NewDb(), append(options, testCase.options...)...)
 			if err != nil {
 				t.Fatalf("new: %v", err)
 			}

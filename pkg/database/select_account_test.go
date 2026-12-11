@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/altshiftab/authentication_go/pkg/database/types/account"
-	"github.com/altshiftab/authentication_go/pkg/database/types/tenant"
 )
 
 // rowDriver is a minimal database/sql driver that returns a single, pre-configured
@@ -63,8 +62,8 @@ func newRowDb(columns []string, values []driver.Value) *sql.DB {
 }
 
 // accountColumns matches the projection of SelectEmailAddressAccount's query:
-// a.id, a.locked, c.id, c.name, roles.
-var accountColumns = []string{"id", "locked", "id", "name", "roles"}
+// a.id, a.locked, roles.
+var accountColumns = []string{"id", "locked", "roles"}
 
 // TestSelectEmailAddressAccount_Scan covers the row-mapping of
 // SelectEmailAddressAccount. It is a regression test for a bug where the scanned
@@ -90,7 +89,7 @@ func TestSelectEmailAddressAccount_Scan(t *testing.T) {
 			args: args{
 				emailAddress: "user@example.com",
 				columns:      accountColumns,
-				values:       []driver.Value{"account-id", true, nil, nil, []byte("{admin,user}")},
+				values:       []driver.Value{"account-id", true, []byte("{admin,user}")},
 			},
 			want: &account.Account{
 				Id:           "account-id",
@@ -104,7 +103,7 @@ func TestSelectEmailAddressAccount_Scan(t *testing.T) {
 			args: args{
 				emailAddress: "user@example.com",
 				columns:      accountColumns,
-				values:       []driver.Value{"account-id", false, nil, nil, []byte("{admin,user}")},
+				values:       []driver.Value{"account-id", false, []byte("{admin,user}")},
 			},
 			want: &account.Account{
 				Id:           "account-id",
@@ -114,17 +113,16 @@ func TestSelectEmailAddressAccount_Scan(t *testing.T) {
 			},
 		},
 		{
-			name: "account with tenant",
+			name: "account with no roles",
 			args: args{
 				emailAddress: "user@example.com",
 				columns:      accountColumns,
-				values:       []driver.Value{"account-id", false, "tenant-id", "Tenant Name", []byte("{}")},
+				values:       []driver.Value{"account-id", false, []byte("{}")},
 			},
 			want: &account.Account{
 				Id:           "account-id",
 				EmailAddress: "user@example.com",
 				Locked:       false,
-				Tenant:       &tenant.Tenant{Id: "tenant-id", Name: "Tenant Name"},
 				Roles:        []string{},
 			},
 		},

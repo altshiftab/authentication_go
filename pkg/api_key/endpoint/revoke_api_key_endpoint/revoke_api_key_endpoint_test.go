@@ -76,7 +76,7 @@ func TestInitialize(t *testing.T) {
 func newAccount(t *testing.T, db *sql.DB, emailAddress string) *apiKeyTesting.Account {
 	t.Helper()
 
-	account, err := apiKeyTesting.InsertAccount(t.Context(), db, emailAddress, "", testRole)
+	account, err := apiKeyTesting.InsertAccount(t.Context(), db, emailAddress, testRole)
 	if err != nil {
 		t.Fatalf("insert account: %v", err)
 	}

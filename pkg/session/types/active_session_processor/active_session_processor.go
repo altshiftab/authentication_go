@@ -53,8 +53,8 @@ type Processor struct {
 	// again of the account.
 	Authorizer *authorizer_request_parser.Parser
 	Db         *sql.DB
-	// Tenant is the tenant every account is taken to be of, where the service fixes one; nil takes
-	// each account's tenant.
+	// Tenant is the tenant every account is taken to be of, where the service has one; nil takes
+	// them to be of none.
 	Tenant *tenant.Tenant
 
 	selectAuthentication func(ctx context.Context, id string, database *sql.DB) (*authenticationPkg.Authentication, error)
@@ -168,11 +168,7 @@ func (p *Processor) Process(
 		}
 	}
 
-	accountTenant, err := tenant.Of(p.Tenant, account)
-	if err != nil {
-		return nil, &response_error.ResponseError{ServerError: altshiftErrors.New(fmt.Errorf("tenant of: %w", err), account.Id)}
-	}
-
+	accountTenant := p.Tenant
 	var tenantId, tenantName string
 	if accountTenant != nil {
 		tenantId = accountTenant.Id

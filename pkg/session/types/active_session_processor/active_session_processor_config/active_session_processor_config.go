@@ -40,9 +40,9 @@ func WithSelectAuthentication(selectAuthentication func(ctx context.Context, id 
 	}
 }
 
-// WithTenant fixes the tenant the token passed on carries, and the authorizer's tenant question is
-// asked of, whatever tenant the account has: the processor of a login serving one tenant alone,
-// configured as its session manager is. active_session_processor.New refuses an id or a name left
+// WithTenant sets the tenant the token passed on carries, and the authorizer's tenant question is
+// asked of: the processor of a login serving one tenant alone, configured as its session manager
+// is. Without it, the account is taken to be of no tenant. active_session_processor.New refuses an id or a name left
 // empty, and an id with a colon in it.
 func WithTenant(id string, name string) Option {
 	return func(config *Config) {

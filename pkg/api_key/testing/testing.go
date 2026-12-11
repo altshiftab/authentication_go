@@ -29,7 +29,6 @@ import (
 	"github.com/altshiftab/authentication_go/pkg/database/types/dbsc_challenge"
 	"github.com/altshiftab/authentication_go/pkg/database/types/oauth_authorization"
 	"github.com/altshiftab/authentication_go/pkg/database/types/oauth_flow"
-	"github.com/altshiftab/authentication_go/pkg/database/types/tenant"
 	"github.com/altshiftab/authentication_go/pkg/session/types/authentication_method"
 	"github.com/altshiftab/authentication_go/pkg/session/types/authorizer_request_parser"
 	"github.com/altshiftab/authentication_go/pkg/session/types/authorizer_request_parser/authorizer_request_parser_config"
@@ -71,9 +70,8 @@ var (
 	Authorizer *authorizer_request_parser.Parser
 )
 
-// extensions are what the tables need beyond PostgreSQL itself: gen_random_bytes for a tenant's id,
-// and citext for an email address.
-var extensions = []string{"pgcrypto", "citext"}
+// extensions are what the tables need beyond PostgreSQL itself: citext for an email address.
+var extensions = []string{"citext"}
 
 // The tables whose type is named for something narrower than the table, as a service generating its
 // schema names them: the table is named after the type.
@@ -82,12 +80,11 @@ type (
 	dbscChallenge struct{ dbsc_challenge.Challenge }
 )
 
-// Schema is the SQL the library's tables generate: an account with its tenant, its sign-ins with
+// Schema is the SQL the library's tables generate: an account, its sign-ins with
 // the device challenges they are refreshed by, the keys it registers with what they mint, the
 // sign-ins begun at an identity provider, and what the OAuth authorization server hands out.
 func Schema() (string, error) {
 	tables, err := postgres.Convert(
-		tenant.Tenant{},
 		account.Account{},
 		authentication.Authentication{},
 		dbscChallenge{},
@@ -304,40 +301,11 @@ func Unique(value string) string {
 type Account struct {
 	Id           string
 	EmailAddress string
-	TenantId     string
 	Roles        []string
 }
 
-// InsertTenant makes a tenant, which an account belongs to when it is given one.
-func InsertTenant(ctx context.Context, db *sql.DB, name string) (string, error) {
-	if db == nil {
-		return "", altshiftErrors.NewWithTrace(nil_error.New("sql db"))
-	}
-
-	if name == "" {
-		return "", altshiftErrors.NewWithTrace(empty_error.New("name"))
-	}
-
-	var tenantId string
-	if err := db.QueryRowContext(
-		ctx,
-		`INSERT INTO tenant (name) VALUES ($1) RETURNING id;`,
-		name,
-	).Scan(&tenantId); err != nil {
-		return "", altshiftErrors.NewWithTrace(fmt.Errorf("sql row scan (insert tenant): %w", err), name)
-	}
-
-	return tenantId, nil
-}
-
-// InsertAccount makes an account with the roles, belonging to the tenant where one is named.
-func InsertAccount(
-	ctx context.Context,
-	db *sql.DB,
-	emailAddress string,
-	tenantId string,
-	roles ...string,
-) (*Account, error) {
+// InsertAccount makes an account with the roles.
+func InsertAccount(ctx context.Context, db *sql.DB, emailAddress string, roles ...string) (*Account, error) {
 	if db == nil {
 		return nil, altshiftErrors.NewWithTrace(nil_error.New("sql db"))
 	}
@@ -351,23 +319,17 @@ func InsertAccount(
 		roles = []string{}
 	}
 
-	var tenantArg any
-	if tenantId != "" {
-		tenantArg = tenantId
-	}
-
 	var accountId string
 	if err := db.QueryRowContext(
 		ctx,
-		`INSERT INTO account (email_address, customer, roles) VALUES ($1, $2, $3) RETURNING id;`,
+		`INSERT INTO account (email_address, roles) VALUES ($1, $2) RETURNING id;`,
 		emailAddress,
-		tenantArg,
 		roles,
 	).Scan(&accountId); err != nil {
 		return nil, altshiftErrors.NewWithTrace(fmt.Errorf("sql row scan (insert account): %w", err), emailAddress)
 	}
 
-	return &Account{Id: accountId, EmailAddress: emailAddress, TenantId: tenantId, Roles: roles}, nil
+	return &Account{Id: accountId, EmailAddress: emailAddress, Roles: roles}, nil
 }
 
 // UnrecordedAuthenticationId is the sign-in a session names when nothing about it is in the database:

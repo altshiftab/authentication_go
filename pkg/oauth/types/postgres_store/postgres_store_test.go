@@ -34,7 +34,7 @@ func TestStore_RotateSeesAccountLockedDuringWait(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
-	account, err := apiKeyTesting.InsertAccount(ctx, db, apiKeyTesting.Unique("account@example.test"), "")
+	account, err := apiKeyTesting.InsertAccount(ctx, db, apiKeyTesting.Unique("account@example.test"))
 	if err != nil {
 		t.Fatalf("insert account: %v", err)
 	}
@@ -102,11 +102,11 @@ func TestStore_Contract(t *testing.T) {
 	t.Parallel()
 
 	db := apiKeyTesting.Db(t)
-	active, err := apiKeyTesting.InsertAccount(t.Context(), db, apiKeyTesting.Unique("account@example.test"), "")
+	active, err := apiKeyTesting.InsertAccount(t.Context(), db, apiKeyTesting.Unique("account@example.test"))
 	if err != nil {
 		t.Fatalf("insert account: %v", err)
 	}
-	locked, err := apiKeyTesting.InsertAccount(t.Context(), db, apiKeyTesting.Unique("account@example.test"), "")
+	locked, err := apiKeyTesting.InsertAccount(t.Context(), db, apiKeyTesting.Unique("account@example.test"))
 	if err != nil {
 		t.Fatalf("insert account: %v", err)
 	}
@@ -129,11 +129,11 @@ func TestStore_ContractWithIdentity(t *testing.T) {
 	t.Parallel()
 
 	db := apiKeyTesting.Db(t)
-	active, err := apiKeyTesting.InsertAccount(t.Context(), db, apiKeyTesting.Unique("account@example.test"), "")
+	active, err := apiKeyTesting.InsertAccount(t.Context(), db, apiKeyTesting.Unique("account@example.test"))
 	if err != nil {
 		t.Fatalf("insert account: %v", err)
 	}
-	locked, err := apiKeyTesting.InsertAccount(t.Context(), db, apiKeyTesting.Unique("account@example.test"), "")
+	locked, err := apiKeyTesting.InsertAccount(t.Context(), db, apiKeyTesting.Unique("account@example.test"))
 	if err != nil {
 		t.Fatalf("insert account: %v", err)
 	}
@@ -156,11 +156,11 @@ func TestStore_ContractWithAccountless(t *testing.T) {
 	t.Parallel()
 
 	db := apiKeyTesting.Db(t)
-	active, err := apiKeyTesting.InsertAccount(t.Context(), db, apiKeyTesting.Unique("account@example.test"), "")
+	active, err := apiKeyTesting.InsertAccount(t.Context(), db, apiKeyTesting.Unique("account@example.test"))
 	if err != nil {
 		t.Fatalf("insert account: %v", err)
 	}
-	locked, err := apiKeyTesting.InsertAccount(t.Context(), db, apiKeyTesting.Unique("account@example.test"), "")
+	locked, err := apiKeyTesting.InsertAccount(t.Context(), db, apiKeyTesting.Unique("account@example.test"))
 	if err != nil {
 		t.Fatalf("insert account: %v", err)
 	}
@@ -328,7 +328,7 @@ func TestStore_IdentityNotKept(t *testing.T) {
 	t.Parallel()
 
 	db := apiKeyTesting.Db(t)
-	account, err := apiKeyTesting.InsertAccount(t.Context(), db, apiKeyTesting.Unique("account@example.test"), "")
+	account, err := apiKeyTesting.InsertAccount(t.Context(), db, apiKeyTesting.Unique("account@example.test"))
 	if err != nil {
 		t.Fatalf("insert account: %v", err)
 	}
@@ -420,7 +420,7 @@ func TestStore_ActiveAuthentication(t *testing.T) {
 		t.Helper()
 
 		emailAddress := apiKeyTesting.Unique("member@example.test")
-		account, err := apiKeyTesting.InsertAccount(t.Context(), db, emailAddress, "")
+		account, err := apiKeyTesting.InsertAccount(t.Context(), db, emailAddress)
 		if err != nil {
 			t.Fatalf("insert account: %v", err)
 		}

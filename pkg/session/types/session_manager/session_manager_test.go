@@ -130,6 +130,8 @@ func newAccount() *accountPkg.Account {
 	}
 }
 
+// newAccountWithTenant is an account naming a tenant, as a service answering for a tenant's accounts
+// names one. Nothing that mints a session reads it.
 func newAccountWithTenant() *accountPkg.Account {
 	a := newAccount()
 	a.Tenant = &tenant.Tenant{Id: "cust-id", Name: "Acme"}
@@ -284,17 +286,6 @@ func TestManager_CreateSession(t *testing.T) {
 			wantHeader: []string{"Set-Cookie", "Secure-Session-Registration"},
 		},
 		{
-			name:         "success with tenant",
-			authMethod:   authentication_method.Sso,
-			emailAddress: testEmail,
-			stubs: &stubs{
-				account:        newAccountWithTenant(),
-				authentication: newAuthentication(),
-			},
-			wantBareOK: true,
-			wantHeader: []string{"Set-Cookie", "Secure-Session-Registration"},
-		},
-		{
 			name:         "empty auth method",
 			authMethod:   "",
 			emailAddress: testEmail,
@@ -369,32 +360,6 @@ func TestManager_CreateSession(t *testing.T) {
 			emailAddress: testEmail,
 			stubs: &stubs{
 				account:        &accountPkg.Account{Id: testAccountId},
-				authentication: newAuthentication(),
-			},
-		},
-		{
-			name:         "tenant empty id",
-			authMethod:   authentication_method.Sso,
-			emailAddress: testEmail,
-			stubs: &stubs{
-				account: &accountPkg.Account{
-					Id:           testAccountId,
-					EmailAddress: testEmail,
-					Tenant:       &tenant.Tenant{Name: "Acme"},
-				},
-				authentication: newAuthentication(),
-			},
-		},
-		{
-			name:         "tenant empty name",
-			authMethod:   authentication_method.Sso,
-			emailAddress: testEmail,
-			stubs: &stubs{
-				account: &accountPkg.Account{
-					Id:           testAccountId,
-					EmailAddress: testEmail,
-					Tenant:       &tenant.Tenant{Id: "cust-id"},
-				},
 				authentication: newAuthentication(),
 			},
 		},
@@ -826,15 +791,16 @@ func TestManager_RefreshSession_RolesFromAccount(t *testing.T) {
 	}
 }
 
-// A renewed session names the tenant the account belongs to now, as it holds the roles the account
-// holds now, and not the tenant the session it renews named: an account moved to another tenant, or
-// taken out of one, is not renewed into the tenant it left. A login serving one tenant renews for that
-// one whatever the account says.
-func TestManager_RefreshSession_TenantFromAccount(t *testing.T) {
+// A renewed session names the tenant of the service renewing it, as it holds the roles the account
+// holds now, and not the tenant the session it renews named, nor any tenant the account names: a
+// session from under another tenant, or from before the service had its tenant, is not renewed for
+// the tenant it named.
+func TestManager_RefreshSession_Tenant(t *testing.T) {
 	t.Parallel()
 
 	const oldAuthorizedParty = "old-id:Old AB"
-	newTenant := &tenant.Tenant{Id: "new-id", Name: "New AB"}
+	accountTenant := &tenant.Tenant{Id: "new-id", Name: "New AB"}
+	withTenant := []session_manager_config.Option{session_manager_config.WithTenant("acme", "Acme AB")}
 
 	testCases := []struct {
 		name           string
@@ -844,15 +810,26 @@ func TestManager_RefreshSession_TenantFromAccount(t *testing.T) {
 		wantTenantId   string
 		wantTenantName string
 	}{
-		{name: "moved to another tenant", sessionParty: oldAuthorizedParty, accountTenant: newTenant, wantTenantId: "new-id", wantTenantName: "New AB"},
-		{name: "taken out of its tenant", sessionParty: oldAuthorizedParty},
-		{name: "given a tenant", accountTenant: newTenant, wantTenantId: "new-id", wantTenantName: "New AB"},
-		{name: "kept in its tenant", sessionParty: "new-id:New AB", accountTenant: newTenant, wantTenantId: "new-id", wantTenantName: "New AB"},
+		{name: "a session of a tenant, renewed by a service of none", sessionParty: oldAuthorizedParty, accountTenant: accountTenant},
+		{name: "a session of no tenant", accountTenant: accountTenant},
 		{
-			name:           "a fixed tenant over the account's",
-			options:        []session_manager_config.Option{session_manager_config.WithTenant("acme", "Acme AB")},
+			name:           "a session of another tenant",
+			options:        withTenant,
 			sessionParty:   oldAuthorizedParty,
-			accountTenant:  newTenant,
+			accountTenant:  accountTenant,
+			wantTenantId:   "acme",
+			wantTenantName: "Acme AB",
+		},
+		{
+			name:           "a session of no tenant, renewed by a service of one",
+			options:        withTenant,
+			wantTenantId:   "acme",
+			wantTenantName: "Acme AB",
+		},
+		{
+			name:           "kept in its tenant",
+			options:        withTenant,
+			sessionParty:   "acme:Acme AB",
 			wantTenantId:   "acme",
 			wantTenantName: "Acme AB",
 		},
@@ -1495,7 +1472,12 @@ func TestManager_MintToken_AuthenticationMethod(t *testing.T) {
 	authentication.Account = newAccountWithTenant()
 	authentication.Account.Roles = []string{"admin", "user"}
 
-	m := newManager(t, signer, &stubs{account: authentication.Account, authentication: authentication})
+	m := newManager(
+		t,
+		signer,
+		&stubs{account: authentication.Account, authentication: authentication},
+		session_manager_config.WithTenant("acme", "Acme AB"),
+	)
 	t.Cleanup(func() { _ = m.Db.Close() })
 
 	browserAuthorizer, err := authorizer_request_parser.New(signer, testIssuer, testCookieDomain)
@@ -1533,8 +1515,8 @@ func TestManager_MintToken_AuthenticationMethod(t *testing.T) {
 		if !slices.Equal(claims.AuthenticationMethods, []string{authenticationMethod}) {
 			t.Errorf("%s: amr %v, want [%s]", authenticationMethod, claims.AuthenticationMethods, authenticationMethod)
 		}
-		if claims.AuthorizedParty != "cust-id:Acme" {
-			t.Errorf("%s: azp %q, want the account's tenant", authenticationMethod, claims.AuthorizedParty)
+		if claims.AuthorizedParty != "acme:Acme AB" {
+			t.Errorf("%s: azp %q, want the service's tenant", authenticationMethod, claims.AuthorizedParty)
 		}
 
 		minted[authenticationMethod] = sessionTokenString
@@ -1939,9 +1921,8 @@ func TestManager_FixedTenant(t *testing.T) {
 			wantAdmission: true,
 		},
 		{
-			name:         "the account's tenant, without a fixed tenant",
-			account:      newAccountWithTenant,
-			wantTenantId: "cust-id",
+			name:    "no tenant for an account naming one, without a fixed tenant",
+			account: newAccountWithTenant,
 		},
 		{
 			name:    "no tenant, without a fixed tenant",
