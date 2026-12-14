@@ -1607,8 +1607,8 @@ var clientHeaders = map[string][]string{
 // firebaseEdges is the range of Firebase Hosting's edges, as Google's front end records them as the
 // last X-Forwarded-For entry of a request Firebase forwarded. vvvp_login trusts no such range, but
 // reads the client two entries from the right; a service that keeps the range current can trust it
-// instead, with the client read past it.
-var firebaseEdges = []netip.Prefix{netip.MustParsePrefix("66.249.93.0/24")}
+// instead, with the client read past it. A documentation range stands in for Google's addresses.
+var firebaseEdges = []netip.Prefix{netip.MustParsePrefix("192.0.2.128/25")}
 
 // withHeaders merges header lines, a later map's lines for a name replacing an earlier one's.
 func withHeaders(headers ...map[string][]string) map[string][]string {
@@ -1720,7 +1720,7 @@ func TestClientMetadataFromContext_ThroughMux(t *testing.T) {
 			forwardedForHops:  2,
 			remoteAddr:        "169.254.1.1:443",
 			headers: withHeaders(clientHeaders, map[string][]string{
-				"X-Forwarded-For": {"198.51.100.7,66.249.93.77"},
+				"X-Forwarded-For": {"198.51.100.7,192.0.2.177"},
 				"User-Agent":      {"test-agent"},
 			}),
 			want: &authenticationPkg.ClientMetadata{IpAddress: "198.51.100.7", UserAgent: "test-agent"},
@@ -1751,7 +1751,7 @@ func TestClientMetadataFromContext_ThroughMux(t *testing.T) {
 			trustForwardedFor: true,
 			trustedProxies:    firebaseEdges,
 			remoteAddr:        "169.254.1.1:443",
-			headers:           withHeaders(clientHeaders, map[string][]string{"X-Forwarded-For": {"198.51.100.7,66.249.93.77"}}),
+			headers:           withHeaders(clientHeaders, map[string][]string{"X-Forwarded-For": {"198.51.100.7,192.0.2.177"}}),
 			want:              &authenticationPkg.ClientMetadata{IpAddress: "198.51.100.7"},
 		},
 		{
@@ -1767,7 +1767,7 @@ func TestClientMetadataFromContext_ThroughMux(t *testing.T) {
 			trustForwardedFor: true,
 			trustedProxies:    firebaseEdges,
 			remoteAddr:        "169.254.1.1:443",
-			headers:           withHeaders(clientHeaders, map[string][]string{"X-Forwarded-For": {"198.51.100.7,66.249.93.77,203.0.113.9"}}),
+			headers:           withHeaders(clientHeaders, map[string][]string{"X-Forwarded-For": {"198.51.100.7,192.0.2.177,203.0.113.9"}}),
 			want:              &authenticationPkg.ClientMetadata{IpAddress: "203.0.113.9"},
 		},
 		{
