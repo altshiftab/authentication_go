@@ -389,12 +389,18 @@ type testRequest struct {
 	headers     http.Header
 	// noToken sends the request without the service's token.
 	noToken bool
+	// chunked sends the body without its length, as the server hands on a chunked one.
+	chunked bool
 }
 
 func (service *testService) serve(t *testing.T, request *testRequest) *httptest.ResponseRecorder {
 	t.Helper()
 
 	httpRequest := httptest.NewRequestWithContext(t.Context(), request.method, request.path, strings.NewReader(request.body))
+	if request.chunked {
+		httpRequest.ContentLength = -1
+		httpRequest.TransferEncoding = []string{"chunked"}
+	}
 	if request.body != "" {
 		contentType := request.contentType
 		if contentType == "" {
@@ -772,6 +778,7 @@ func TestEndpoint_Bodies(t *testing.T) {
 		path         string
 		body         string
 		contentType  string
+		chunked      bool
 		wantStatus   int
 		wantScimType string
 	}{
@@ -790,6 +797,11 @@ func TestEndpoint_Bodies(t *testing.T) {
 		{name: "a PATCH of a group not there", method: http.MethodPatch, path: "/scim/v2/Groups/1", body: `{"Operations":[{"op":"add","path":"displayName","value":"x"}]}`, wantStatus: http.StatusNotFound},
 		{name: "a group's PATCH refused", method: http.MethodPatch, path: "/scim/v2/Groups/1", body: `{"Operations":[{"op":"remove","path":"displayName"}]}`, wantStatus: http.StatusBadRequest, wantScimType: scim.ScimTypeInvalidValue},
 		{name: "a GET with a body", method: http.MethodGet, path: "/scim/v2/Users", body: `{}`, wantStatus: http.StatusRequestEntityTooLarge},
+		// A body sent chunked comes without a length, and is read like one that has it.
+		{name: "chunked", method: http.MethodPost, path: "/scim/v2/Users", body: strings.ReplaceAll(testUserBody, "u1@", "chunked@"), chunked: true, wantStatus: http.StatusCreated},
+		{name: "a chunked PATCH of a user not there", method: http.MethodPatch, path: "/scim/v2/Users/1", body: `{"Operations":[{"op":"add","path":"displayName","value":"x"}]}`, chunked: true, wantStatus: http.StatusNotFound},
+		{name: "chunked, larger than any request is", method: http.MethodPost, path: "/scim/v2/Groups", body: `{"displayName":"` + strings.Repeat("a", 5000) + `"}`, chunked: true, wantStatus: http.StatusRequestEntityTooLarge},
+		{name: "a chunked GET with a body", method: http.MethodGet, path: "/scim/v2/Users", body: `{}`, chunked: true, wantStatus: http.StatusRequestEntityTooLarge},
 	}
 
 	for _, testCase := range testCases {
@@ -801,6 +813,7 @@ func TestEndpoint_Bodies(t *testing.T) {
 				path:        testCase.path,
 				body:        testCase.body,
 				contentType: testCase.contentType,
+				chunked:     testCase.chunked,
 			})
 			if recorder.Code != testCase.wantStatus {
 				t.Fatalf("%s: got %d, want %d: %s", testCase.name, recorder.Code, testCase.wantStatus, recorder.Body.String())
