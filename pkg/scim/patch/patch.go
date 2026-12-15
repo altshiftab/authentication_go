@@ -268,6 +268,11 @@ func User(request *resource.PatchRequest) (*UserChange, error) {
 
 		canonical, err := filter.CanonicalPath(path, scim.SchemaUser)
 		if err != nil {
+			// A path that cannot be read to an attribute the store does not keep is no part of the
+			// change, as one that can be is not.
+			if !slices.Contains(keptUserAttributes, attributeOf(path)) {
+				return nil
+			}
 			return unreadablePath(rawPath, err)
 		}
 
@@ -278,6 +283,36 @@ func User(request *resource.PatchRequest) (*UserChange, error) {
 	}
 
 	return change, nil
+}
+
+// The attributes a change is made of, or that it refuses to change, as a canonical path names them.
+const (
+	attributeUserName    = "username"
+	attributeExternalId  = "externalid"
+	attributeDisplayName = "displayname"
+	attributeName        = "name"
+	attributeEmails      = "emails"
+	attributeActive      = "active"
+	attributeId          = "id"
+	attributeMembers     = "members"
+)
+
+// keptUserAttributes and keptGroupAttributes are the attributes a change to a user or a group is made
+// of, or that it refuses to change.
+var (
+	keptUserAttributes = []string{
+		attributeUserName, attributeExternalId, attributeDisplayName, attributeName, attributeEmails, attributeActive, attributeId,
+	}
+	keptGroupAttributes = []string{attributeDisplayName, attributeExternalId, attributeMembers, attributeId}
+)
+
+// attributeOf is the attribute a path is to, lowercased: its name, without a value filter or a
+// sub-attribute.
+func attributeOf(path string) string {
+	if end := strings.IndexAny(path, "[."); end >= 0 {
+		path = path[:end]
+	}
+	return strings.ToLower(strings.TrimSpace(path))
 }
 
 // invalidPath refuses a path to an attribute the store keeps, written in a form not read here. The
@@ -293,7 +328,7 @@ func unreadablePath(rawPath string, err error) error {
 
 func applyUserPath(change *UserChange, op string, rawPath string, path string, value jsontext.Value) error {
 	switch path {
-	case "active":
+	case attributeActive:
 		if op == opRemove {
 			return required("active")
 		}
@@ -302,7 +337,7 @@ func applyUserPath(change *UserChange, op string, rawPath string, path string, v
 			return err
 		}
 		change.Active = &active
-	case "username":
+	case attributeUserName:
 		if op == opRemove {
 			return required("userName")
 		}
@@ -314,17 +349,17 @@ func applyUserPath(change *UserChange, op string, rawPath string, path string, v
 			return required("userName")
 		}
 		change.UserName = &userName
-	case "externalid":
+	case attributeExternalId:
 		return setString(&change.ExternalId, op, value, "externalId")
-	case "displayname":
+	case attributeDisplayName:
 		return setString(&change.DisplayName, op, value, "displayName")
 	case "name.givenname":
 		return setString(&change.GivenName, op, value, "name.givenName")
 	case "name.familyname":
 		return setString(&change.FamilyName, op, value, "name.familyName")
-	case "name":
+	case attributeName:
 		return applyName(change, op, value)
-	case "emails":
+	case attributeEmails:
 		return applyEmails(change, op, value)
 	case workEmailValuePath:
 		return setString(&change.WorkEmail, op, value, workEmailValuePath)
@@ -332,7 +367,7 @@ func applyUserPath(change *UserChange, op string, rawPath string, path string, v
 		return applyWorkEmail(change, op, value)
 	case "emails.value":
 		return invalidPath(rawPath, "which address is meant is not said")
-	case "id":
+	case attributeId:
 		return scim.BadRequest(scim.ScimTypeMutability, "id cannot be changed.")
 	}
 
@@ -560,11 +595,14 @@ func Group(request *resource.PatchRequest) (*GroupChange, error) {
 
 		canonical, err := filter.CanonicalPath(path, scim.SchemaGroup)
 		if err != nil {
+			if !slices.Contains(keptGroupAttributes, attributeOf(path)) {
+				return nil
+			}
 			return unreadablePath(rawPath, err)
 		}
 
 		switch canonical {
-		case "displayname":
+		case attributeDisplayName:
 			if op == opRemove {
 				return required("displayName")
 			}
@@ -577,9 +615,9 @@ func Group(request *resource.PatchRequest) (*GroupChange, error) {
 			}
 			change.DisplayName = &displayName
 			return nil
-		case "externalid":
+		case attributeExternalId:
 			return setString(&change.ExternalId, op, value, "externalId")
-		case "members":
+		case attributeMembers:
 			ids, err := decodeMembers(value)
 			if err != nil {
 				return err
@@ -599,7 +637,7 @@ func Group(request *resource.PatchRequest) (*GroupChange, error) {
 				}
 			}
 			return nil
-		case "id":
+		case attributeId:
 			return scim.BadRequest(scim.ScimTypeMutability, "id cannot be changed.")
 		}
 
@@ -615,7 +653,9 @@ func Group(request *resource.PatchRequest) (*GroupChange, error) {
 			membership.leave([]string{id})
 			return nil
 		}
-		if strings.HasPrefix(canonical, "members") {
+		// The members' sub-attributes, or members selected otherwise: not an attribute whose name
+		// merely begins as theirs does.
+		if strings.HasPrefix(canonical, "members[") || strings.HasPrefix(canonical, "members.") {
 			return invalidPath(rawPath, "members are added and removed as a whole or by value")
 		}
 

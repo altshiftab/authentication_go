@@ -5,6 +5,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -15,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/altshiftab/authentication_go/pkg/log_masking"
 	"github.com/altshiftab/authentication_go/pkg/scim"
 	"github.com/altshiftab/authentication_go/pkg/scim/patch"
 	"github.com/altshiftab/authentication_go/pkg/scim/store"
@@ -22,7 +24,9 @@ import (
 	"github.com/altshiftab/authentication_go/pkg/scim/types/resource"
 	muxPkg "github.com/altshiftab/utils_go/pkg/http/mux"
 	"github.com/altshiftab/utils_go/pkg/http/mux/types/response_error"
+	altshiftHttpContext "github.com/altshiftab/utils_go/pkg/http/context"
 	altshiftHttpTypes "github.com/altshiftab/utils_go/pkg/http/types"
+	"github.com/altshiftab/utils_go/pkg/http/types/http_context_extractor"
 	"github.com/altshiftab/utils_go/pkg/http/types/problem_detail"
 )
 
@@ -840,6 +844,9 @@ func TestEndpoint_Paging(t *testing.T) {
 		{name: "a start that is no number", query: "startIndex=x", wantStatus: http.StatusBadRequest},
 		{name: "a count that is no number", query: "count=x", wantStatus: http.StatusBadRequest},
 		{name: "a filter not supported", query: "filter=" + url.QueryEscape(`userName sw "p"`), wantStatus: http.StatusBadRequest},
+		// A pair that cannot be decoded, which URL.Query would leave out, answering with every user.
+		{name: "a filter that cannot be decoded", query: `filter=userName%20eq%20"100%"`, wantStatus: http.StatusBadRequest},
+		{name: "a count that cannot be decoded", query: "count=%zz", wantStatus: http.StatusBadRequest},
 	}
 
 	for _, testCase := range testCases {
@@ -860,6 +867,44 @@ func TestEndpoint_Paging(t *testing.T) {
 				t.Fatalf("%s: got %s", testCase.name, recorder.Body.String())
 			}
 		})
+	}
+}
+
+// A creation answers with the attributes asked for, as a read does (RFC 7644 Section 3.9).
+func TestEndpoint_CreatedAsAsked(t *testing.T) {
+	t.Parallel()
+
+	service := newTestService(t, true)
+
+	recorder := service.serve(t, &testRequest{method: http.MethodPost, path: "/scim/v2/Users?attributes=userName", body: testUserBody})
+	if recorder.Code != http.StatusCreated {
+		t.Fatalf("create user: %d: %s", recorder.Code, recorder.Body.String())
+	}
+	user := decode[*resource.User](t, recorder)
+	if user.Id == "" || user.UserName != "u1@example.com" || len(user.Emails) != 0 || user.Name != nil {
+		t.Fatalf("create user: got %s, want its user name alone", recorder.Body.String())
+	}
+	if recorder.Header().Get("Location") != testOrigin+"/scim/v2/Users/"+user.Id {
+		t.Fatalf("create user: Location %q", recorder.Header().Get("Location"))
+	}
+
+	recorder = service.serve(t, &testRequest{
+		method: http.MethodPost,
+		path:   "/scim/v2/Groups?excludedAttributes=members",
+		body:   `{"displayName":"Group1","members":[{"value":"` + user.Id + `"}]}`,
+	})
+	if recorder.Code != http.StatusCreated {
+		t.Fatalf("create group: %d: %s", recorder.Code, recorder.Body.String())
+	}
+	group := decode[*resource.Group](t, recorder)
+	if group.Id == "" || group.DisplayName != "Group1" || strings.Contains(recorder.Body.String(), "members") {
+		t.Fatalf("create group: got %s, want it without its members", recorder.Body.String())
+	}
+
+	// The members left out of the answer are the group's all the same.
+	recorder = service.serve(t, &testRequest{method: http.MethodGet, path: "/scim/v2/Groups/" + group.Id})
+	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), `"members":[{"value":"`+user.Id) {
+		t.Fatalf("read group: %d: %s", recorder.Code, recorder.Body.String())
 	}
 }
 
@@ -969,28 +1014,76 @@ func TestEndpoint_Initialize(t *testing.T) {
 	}
 }
 
+// logged is the request's log line as the extractor writes it: the query, the bodies both ways and the
+// token, at the path.
+func logged(t *testing.T, extractor *http_context_extractor.Extractor, method string, target string, body string) string {
+	t.Helper()
+
+	request := httptest.NewRequestWithContext(t.Context(), method, testOrigin+target, nil)
+	request.Header.Set("Content-Type", "application/scim+json")
+	request.Header.Set("Authorization", "Bearer "+testPrefix+"a-made-up-token")
+	httpContext := &altshiftHttpTypes.HttpContext{
+		Request:     request,
+		RequestBody: []byte(body),
+		Response: &http.Response{
+			StatusCode: http.StatusNotFound,
+			Header:     http.Header{"Content-Type": {"application/scim+json"}},
+		},
+		ResponseBody: []byte(body),
+	}
+
+	record := slog.NewRecord(time.Now(), slog.LevelWarn, "A client error occurred.", 0)
+	if err := extractor.Handle(altshiftHttpContext.WithHttpContextValue(t.Context(), httpContext), &record); err != nil {
+		t.Fatalf("handle: %v", err)
+	}
+	var builder strings.Builder
+	record.Attrs(func(attr slog.Attr) bool {
+		builder.WriteString(attr.String())
+		return true
+	})
+	return builder.String()
+}
+
+// The log leaves out the filter, the bodies and the token wherever the endpoint answers: below the
+// base path, and at the base path itself, which the mux routes to it too.
 func TestEndpoint_Masking(t *testing.T) {
 	t.Parallel()
 
-	endpoint := New("/scim/v2/")
+	// The local part is looked for, which the log writes alike whether the address is escaped or not.
+	const localPart, address = "someone", "someone@example.com"
+	filterQuery := "?filter=" + url.QueryEscape(`userName eq "`+address+`"`)
+	body := `{"userName":"` + address + `"}`
 
-	urls := endpoint.MaskedUrlParams()
-	if len(urls) != 1 || urls[0].Path != "/scim/v2/*" || urls[0].Query != "filter" {
-		t.Fatalf("masked url params: %+v", urls)
+	testCases := []struct {
+		name   string
+		method string
+		target string
+		body   string
+	}{
+		{name: "a lookup", method: http.MethodGet, target: "/scim/v2/Users" + filterQuery},
+		{name: "a lookup at the base path", method: http.MethodGet, target: "/scim/v2" + filterQuery},
+		{name: "a creation", method: http.MethodPost, target: "/scim/v2/Users", body: body},
+		{name: "a creation at the base path", method: http.MethodPost, target: "/scim/v2", body: body},
+		{name: "a creation at the base path with a slash", method: http.MethodPost, target: "/scim/v2/", body: body},
 	}
 
-	bodies, err := endpoint.MaskedBodyFields()
-	if err != nil || bodies == nil || len(bodies.Request) != 1 || len(bodies.Response) != 1 {
-		t.Fatalf("masked bodies: %+v, %v", bodies, err)
-	}
-	for _, masked := range slices.Concat(bodies.Request, bodies.Response) {
-		if masked.Url.Path != "/scim/v2/*" || len(masked.Fields) != 0 {
-			t.Fatalf("masked body: %+v", masked)
-		}
-	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
 
-	headers := endpoint.MaskedHeaders()
-	if len(headers) != 1 || headers[0].Url.Path != "/scim/v2/*" || !slices.Equal(headers[0].Headers, []string{"Authorization"}) {
-		t.Fatalf("masked headers: %+v", headers)
+			unmasked := logged(t, http_context_extractor.New(), testCase.method, testCase.target, testCase.body)
+			if !strings.Contains(unmasked, localPart) {
+				t.Fatalf("%s: the log writes nothing to mask: %s", testCase.name, unmasked)
+			}
+
+			extractor := http_context_extractor.New()
+			if err := log_masking.Apply(extractor, New("/scim/v2/")); err != nil {
+				t.Fatalf("%s: log masking apply: %v", testCase.name, err)
+			}
+			masked := logged(t, extractor, testCase.method, testCase.target, testCase.body)
+			if strings.Contains(masked, localPart) || strings.Contains(masked, "a-made-up-token") {
+				t.Errorf("%s: the log writes the address or the token: %s", testCase.name, masked)
+			}
+		})
 	}
 }

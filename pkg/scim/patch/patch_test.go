@@ -164,6 +164,23 @@ func TestUser(t *testing.T) {
 		{name: "an address by value", body: `{"Operations":[{"op":"replace","path":"emails[value eq \"a@example.com\"].value","value":"b@example.com"}]}`, wantScimType: scim.ScimTypeInvalidPath},
 		{name: "addresses' values unselected", body: `{"Operations":[{"op":"replace","path":"emails.value","value":"b@example.com"}]}`, wantScimType: scim.ScimTypeInvalidPath},
 		{name: "a value filter of two", body: `{"Operations":[{"op":"replace","path":"emails[type eq \"work\" and primary eq true].value","value":"b@example.com"}]}`, wantScimType: scim.ScimTypeInvalidPath},
+		{
+			name: "an attribute not kept, by a value filter of two",
+			body: `{"Operations":[{"op":"replace","path":"phoneNumbers[type eq \"work\" and primary eq true].value","value":"070-1740605"}]}`,
+			want: &UserChange{},
+		},
+		{
+			name: "an attribute not kept, removed by a filter not read",
+			body: `{"Operations":[{"op":"remove","path":"addresses[type ne \"home\"]"}]}`,
+			want: &UserChange{},
+		},
+		{
+			name: "an attribute not kept beside one that is",
+			body: `{"Operations":[
+				{"op":"remove","path":"addresses[type ne \"home\"]"},
+				{"op":"replace","path":"displayName","value":"Someone"}]}`,
+			want: &UserChange{DisplayName: ptr("Someone")},
+		},
 	}
 
 	for _, testCase := range testCases {
@@ -274,6 +291,22 @@ func TestGroup(t *testing.T) {
 		{name: "an add of members without a value", body: `{"Operations":[{"op":"add","path":"members"}]}`, wantScimType: scim.ScimTypeInvalidSyntax},
 		{name: "a member removed by a path naming an address", body: `{"Operations":[{"op":"remove","path":"members[display eq \"a@example.com\"]"}]}`, wantScimType: scim.ScimTypeInvalidPath},
 		{name: "a member's sub-attribute", body: `{"Operations":[{"op":"replace","path":"members.display","value":"x"}]}`, wantScimType: scim.ScimTypeInvalidPath},
+		{name: "members selected by a filter not read", body: `{"Operations":[{"op":"remove","path":"members[type eq \"User\" and value eq \"a\"]"}]}`, wantScimType: scim.ScimTypeInvalidPath},
+		{
+			name: "an attribute not kept whose name begins as the members'",
+			body: `{"Operations":[{"op":"replace","path":"membership","value":"x"},{"op":"replace","path":"membersCount","value":3}]}`,
+			want: &GroupChange{AddMembers: []string{}, RemoveMembers: []string{}},
+		},
+		{
+			name: "an attribute not kept whose name begins as the members', without a path",
+			body: `{"Operations":[{"op":"replace","value":{"membership":"x","displayName":"New"}}]}`,
+			want: &GroupChange{DisplayName: ptr("New"), AddMembers: []string{}, RemoveMembers: []string{}},
+		},
+		{
+			name: "an attribute not kept, by a value filter of two",
+			body: `{"Operations":[{"op":"remove","path":"owners[type eq \"User\" and value eq \"a\"]"}]}`,
+			want: &GroupChange{AddMembers: []string{}, RemoveMembers: []string{}},
+		},
 	}
 
 	for _, testCase := range testCases {

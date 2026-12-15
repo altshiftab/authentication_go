@@ -348,6 +348,12 @@ func (e *Endpoint) handle(request *http.Request, body []byte) (*response.Respons
 		return nil, notFound()
 	}
 
+	// A query that cannot be read is refused rather than read in part: URL.Query leaves out a pair
+	// it cannot decode, and a filter left out would answer with every resource.
+	if _, err := url.ParseQuery(request.URL.RawQuery); err != nil {
+		return nil, scim.ResponseError(fmt.Errorf("%w: %w", scim.BadRequest("", "The query string is not valid."), err))
+	}
+
 	method := request.Method
 	if method == http.MethodHead {
 		method = http.MethodGet
@@ -746,7 +752,7 @@ func (e *Endpoint) createUser(request *http.Request, body []byte, caller *scim.C
 	completed := e.completeUser(user)
 	return respond(
 		http.StatusCreated,
-		completed,
+		completed.Project(projection.Parse(request.URL.Query(), scim.SchemaUser)),
 		&response.HeaderEntry{Name: "Location", Value: completed.Meta.Location},
 	)
 }
@@ -799,7 +805,7 @@ func (e *Endpoint) createGroup(request *http.Request, body []byte, caller *scim.
 	completed := e.completeGroup(group)
 	return respond(
 		http.StatusCreated,
-		completed,
+		completed.Project(projection.Parse(request.URL.Query(), scim.SchemaGroup)),
 		&response.HeaderEntry{Name: "Location", Value: completed.Meta.Location},
 	)
 }
@@ -975,26 +981,39 @@ func discoveryResponse[T any](id string, documents []T, idOf func(T) string) (*r
 	return respond(http.StatusOK, listResponse(len(resources), 1, resources))
 }
 
+// maskedPaths are the paths the endpoint answers at: the base path, which "/*" does not match, and
+// every path below it.
+func (e *Endpoint) maskedPaths() []string {
+	return []string{e.BasePath, e.BasePath + "/*"}
+}
+
 // MaskedUrlParams is the filter, which names the users looked up by their names and addresses.
 func (e *Endpoint) MaskedUrlParams() []*schema.Url {
-	return []*schema.Url{
-		{Path: e.BasePath + "/*", Query: "filter"},
+	urls := make([]*schema.Url, 0, 2)
+	for _, path := range e.maskedPaths() {
+		urls = append(urls, &schema.Url{Path: path, Query: "filter"})
 	}
+	return urls
 }
 
 // MaskedBodyFields is every body, both ways, whole: each is a person's name and address, or the
 // members of a group.
 func (e *Endpoint) MaskedBodyFields() (*log_masking.BodyFields, error) {
-	masked := []*http_context_extractor_config.MaskedBodyFields{{Url: &schema.Url{Path: e.BasePath + "/*"}}}
+	masked := make([]*http_context_extractor_config.MaskedBodyFields, 0, 2)
+	for _, path := range e.maskedPaths() {
+		masked = append(masked, &http_context_extractor_config.MaskedBodyFields{Url: &schema.Url{Path: path}})
+	}
 
 	return &log_masking.BodyFields{Request: masked, Response: masked}, nil
 }
 
 // MaskedHeaders is the token, whole.
 func (e *Endpoint) MaskedHeaders() []*http_context_extractor_config.MaskedHeader {
-	return []*http_context_extractor_config.MaskedHeader{
-		{Url: &schema.Url{Path: e.BasePath + "/*"}, Headers: []string{"Authorization"}},
+	headers := make([]*http_context_extractor_config.MaskedHeader, 0, 2)
+	for _, path := range e.maskedPaths() {
+		headers = append(headers, &http_context_extractor_config.MaskedHeader{Url: &schema.Url{Path: path}, Headers: []string{"Authorization"}})
 	}
+	return headers
 }
 
 // Ensure the endpoint says what the log masks.
