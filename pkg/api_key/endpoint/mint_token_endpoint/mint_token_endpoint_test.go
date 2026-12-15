@@ -1,6 +1,7 @@
 package mint_token_endpoint
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
@@ -399,6 +400,28 @@ func TestEndpoint(t *testing.T) {
 		result := mint(t, httpServer.URL, testEndpoint.Path, revokedClient.assert(t, "assertion-1", nil))
 		if result.StatusCode != http.StatusForbidden {
 			t.Errorf("got status %d (%s), want %d", result.StatusCode, result.Body, http.StatusForbidden)
+		}
+	})
+
+	t.Run("a locked account's key mints nothing", func(t *testing.T) {
+		lockedAccount := newAccount(t, db, apiKeyTesting.Unique("api-key-locked@example.com"), "user")
+		lockedClient := newAssertingClient(t)
+		registerKey(t, db, lockedAccount.Id, lockedClient.key, "a key of a locked account", nil)
+		if _, err := db.ExecContext(t.Context(), `UPDATE account SET locked = true WHERE id = $1;`, lockedAccount.Id); err != nil {
+			t.Fatalf("lock account: %v", err)
+		}
+
+		result := mint(t, httpServer.URL, testEndpoint.Path, lockedClient.assert(t, "assertion-1", nil))
+		if result.StatusCode != http.StatusForbidden || !bytes.Contains(result.Body, []byte("The account is locked.")) {
+			t.Errorf("got status %d (%s), want %d saying the account is locked", result.StatusCode, result.Body, http.StatusForbidden)
+		}
+
+		var signIns int
+		if err := db.QueryRowContext(t.Context(), `SELECT count(*) FROM authentication WHERE account = $1;`, lockedAccount.Id).Scan(&signIns); err != nil {
+			t.Fatalf("count sign-ins: %v", err)
+		}
+		if signIns != 0 {
+			t.Errorf("A locked account was given %d sign-in(s).", signIns)
 		}
 	})
 

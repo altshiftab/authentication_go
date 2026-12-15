@@ -39,6 +39,9 @@ var ErrAssertionAlreadyUsed = errors.New("the assertion has already been used")
 // ErrKeyRevoked says the key was revoked by the time its mint was recorded, after the caller read it.
 var ErrKeyRevoked = errors.New("the key has been revoked")
 
+// ErrAccountLocked says the key's account was locked by the time its mint was recorded.
+var ErrAccountLocked = errors.New("the account is locked")
+
 /*
  * AuthenticationLifetime is how long the sign-in row a key mints under is kept alive, extended at
  * every mint.
@@ -367,13 +370,17 @@ func (c *Cruder) SelectForMint(ctx context.Context, keyId string) (*Key, error) 
  * RecordMint remembers the assertion, keeps the key's sign-in alive, and returns that sign-in with
  * the account it belongs to, ready for a token to be minted from.
  *
- * One transaction, and the order matters. The key's row is locked first and its revocation read
- * again: the caller read the key before verifying the assertion, and a revoke committed since must
- * not be followed by a sign-in made for the key it revoked, while one arriving after waits for this
- * transaction and ends the sign-in it leaves. The assertion is stored next, so that a replay fails
- * before anything else is touched; the sign-in is then reused where there is a live one for this
- * key, and made where there is not, which is what keeps one key to one entry in the account's
- * activity however often it mints.
+ * One transaction, and the order matters. The account is read first, FOR SHARE, and a locked one
+ * refused with ErrAccountLocked, as a browser's sign-in is: a lock under way is waited for and the
+ * account read again once it is committed, and a lock that comes later waits for this transaction
+ * and ends the sign-in it leaves. It comes before the key so that the account is always locked
+ * before its keys, as a change to the account that revokes them locks them. The key's row is locked
+ * next and its revocation read again: the caller read the key before verifying the assertion, and a
+ * revoke committed since must not be followed by a sign-in made for the key it revoked, while one
+ * arriving after waits for this transaction and ends the sign-in it leaves. The assertion is stored
+ * next, so that a replay fails before anything else is touched; the sign-in is then reused where
+ * there is a live one for this key, and made where there is not, which is what keeps one key to one
+ * entry in the account's activity however often it mints.
  *
  * How long the assertion is remembered for is counted here, by the database's own clock, and both
  * statements below read it within the one transaction -- so the row that was just written cannot be
@@ -416,6 +423,14 @@ func (c *Cruder) RecordMint(
 			)
 		}
 	}()
+
+	account, err := selectAccount(ctx, transaction, key.AccountId)
+	if err != nil {
+		return nil, altshiftErrors.New(fmt.Errorf("select account: %w", err), key.AccountId)
+	}
+	if account.Locked {
+		return nil, ErrAccountLocked
+	}
 
 	// FOR UPDATE rather than FOR SHARE: the transaction updates the row further down, and two mints
 	// of one key each holding a share lock would deadlock upgrading it.
@@ -491,11 +506,6 @@ func (c *Cruder) RecordMint(
 		key.Id,
 	); err != nil {
 		return nil, altshiftErrors.NewWithTrace(fmt.Errorf("sql exec context (last used at): %w", err))
-	}
-
-	account, err := selectAccount(ctx, transaction, key.AccountId)
-	if err != nil {
-		return nil, altshiftErrors.New(fmt.Errorf("select account: %w", err), key.AccountId)
 	}
 
 	if err := transaction.Commit(); err != nil {
@@ -577,13 +587,15 @@ func insertAuthenticationForKey(
 }
 
 // The account a token is minted for, with what the claims need: the address it is addressed to and
-// the roles it carries.
+// the roles it carries. FOR SHARE, so that a change to the account under way is waited for, and one
+// that comes later waits for the mint.
 func selectAccount(ctx context.Context, transaction *sql.Tx, accountId string) (*accountPkg.Account, error) {
 	row := transaction.QueryRowContext(
 		ctx,
 		`SELECT a.id, a.email_address, a.locked, COALESCE(a.roles, '{}'::text[])
 		 FROM account a
-		 WHERE a.id = $1;`,
+		 WHERE a.id = $1
+		 FOR SHARE;`,
 		accountId,
 	)
 	if row == nil {

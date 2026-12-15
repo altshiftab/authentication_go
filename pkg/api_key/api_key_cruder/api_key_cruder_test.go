@@ -9,6 +9,7 @@ import (
 	"errors"
 	"os"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -310,7 +311,7 @@ func TestRecordMint(t *testing.T) {
 	accountId := createAccount(t, db, emailAddress)
 	key := createKey(t, db, accountId, "a build runner")
 
-	metadata := &authenticationPkg.ClientMetadata{IpAddress: "81.2.3.4", UserAgent: "curl/8.9.1"}
+	metadata := &authenticationPkg.ClientMetadata{IpAddress: "203.0.113.7", UserAgent: "curl/8.9.1"}
 
 	authentication, err := cruder.RecordMint(t.Context(), key, "assertion-1", metadata)
 	if err != nil {
@@ -378,7 +379,7 @@ func TestRecordMint(t *testing.T) {
 	}
 
 	// What the activity page shows of it came from the request that minted.
-	if authentications[0] != [2]string{"81.2.3.4", "curl/8.9.1"} {
+	if authentications[0] != [2]string{"203.0.113.7", "curl/8.9.1"} {
 		t.Errorf("got %q; want the metadata the mint carried", authentications[0])
 	}
 
@@ -594,6 +595,110 @@ func TestRecordMintAfterARevokeItDidNotSee(t *testing.T) {
 	}
 	if signIns != 0 {
 		t.Errorf("A revoked key was given %d sign-in(s).", signIns)
+	}
+}
+
+// A mint is recorded for an account only while it is not locked. A lock under way is waited for:
+// committed, it refuses the mint; rolled back, the mint goes ahead. Either way, a lock never commits
+// beside a sign-in it could not see to end.
+func TestRecordMintWaitsForALockUnderWay(t *testing.T) {
+	t.Parallel()
+
+	db := apiKeyTesting.Db(t)
+
+	testCases := []struct {
+		name    string
+		commit  bool
+		wantErr error
+	}{
+		{name: "a lock committed", commit: true, wantErr: ErrAccountLocked},
+		{name: "a lock rolled back", commit: false, wantErr: nil},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			accountId := createAccount(t, db, apiKeyTesting.Unique("api-key-lock-race@example.com"))
+			key := createKey(t, db, accountId, "minting under a lock")
+
+			// The lock, as a change to the account makes one: the account row is locked first, and
+			// the account's sign-ins ended after, in the same transaction.
+			transaction, err := db.BeginTx(t.Context(), nil)
+			if err != nil {
+				t.Fatalf("%s: begin: %v", testCase.name, err)
+			}
+			defer func() { _ = transaction.Rollback() }()
+
+			var lockerPid int
+			if err := transaction.QueryRowContext(t.Context(), `SELECT pg_backend_pid();`).Scan(&lockerPid); err != nil {
+				t.Fatalf("%s: backend pid: %v", testCase.name, err)
+			}
+			if _, err := transaction.ExecContext(t.Context(), `UPDATE account SET locked = true WHERE id = $1;`, accountId); err != nil {
+				t.Fatalf("%s: lock: %v", testCase.name, err)
+			}
+
+			var waitGroup sync.WaitGroup
+			var mintErr error
+			waitGroup.Go(func() {
+				_, mintErr = (&Cruder{Database: db}).RecordMint(t.Context(), key, "assertion-1", nil)
+			})
+
+			// The mint is to be waiting on the lock before the lock ends anything: otherwise the
+			// order tested is not the one the race needs.
+			deadline := time.Now().Add(10 * time.Second)
+			for {
+				var waiting bool
+				if err := db.QueryRowContext(
+					t.Context(),
+					`SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)));`,
+					lockerPid,
+				).Scan(&waiting); err != nil {
+					t.Fatalf("%s: select waiting: %v", testCase.name, err)
+				}
+				if waiting {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("%s: the mint never waited on the lock", testCase.name)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+
+			if _, err := transaction.ExecContext(
+				t.Context(),
+				`UPDATE authentication SET ended = true, ended_at = now() WHERE account = $1 AND NOT ended;`,
+				accountId,
+			); err != nil {
+				t.Fatalf("%s: end authentications: %v", testCase.name, err)
+			}
+			if testCase.commit {
+				err = transaction.Commit()
+			} else {
+				err = transaction.Rollback()
+			}
+			if err != nil {
+				t.Fatalf("%s: end the lock: %v", testCase.name, err)
+			}
+			waitGroup.Wait()
+
+			if !errors.Is(mintErr, testCase.wantErr) {
+				t.Fatalf("%s: got %v, want %v", testCase.name, mintErr, testCase.wantErr)
+			}
+
+			var live int
+			if err := db.QueryRowContext(
+				t.Context(),
+				`SELECT count(*) FROM authentication au JOIN account a ON a.id = au.account
+				 WHERE au.account = $1 AND NOT au.ended AND a.locked;`,
+				accountId,
+			).Scan(&live); err != nil {
+				t.Fatalf("%s: count live sign-ins: %v", testCase.name, err)
+			}
+			if live != 0 {
+				t.Errorf("%s: the locked account has %d live sign-in(s).", testCase.name, live)
+			}
+		})
 	}
 }
 

@@ -203,6 +203,16 @@ func (e *Endpoint) Initialize(sessionManager *session_manager.Manager, db *sql.D
 			if errors.Is(err, api_key_cruder.ErrKeyRevoked) {
 				return nil, revoked()
 			}
+			// Locked since: answered as the session manager answers a locked account.
+			if errors.Is(err, api_key_cruder.ErrAccountLocked) {
+				return nil, &response_error.ResponseError{
+					ProblemDetail: problem_detail.New(
+						http.StatusForbidden,
+						problem_detail_config.WithDetail("The account is locked."),
+					),
+					ClientError: wrappedErr,
+				}
+			}
 			if errors.Is(err, api_key_cruder.ErrAssertionAlreadyUsed) {
 				return nil, &response_error.ResponseError{
 					ProblemDetail: problem_detail.New(
