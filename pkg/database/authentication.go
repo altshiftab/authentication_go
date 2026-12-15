@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net"
 	"slices"
@@ -28,10 +29,17 @@ func isIdTokenUniqueViolation(err error) bool {
 }
 
 const (
-	authenticationInsertQuery = `INSERT INTO authentication (account, created_at, expires_at, id_token_hash, ip_address, ip_address_country, ip_address_city, user_agent) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id;`
+	// The account is read FOR SHARE, and an authentication is inserted only while it is not locked.
+	// A sign-in reads the account well before it inserts, and a lock committed in between ends the
+	// account's authentications before this one exists, which would leave it running for an account
+	// locked under it. FOR SHARE waits for a change to the account that is under way and reads the
+	// account again once it is committed; a change that comes later waits for the sign-in instead,
+	// and finds the authentication there to end.
+	authenticationInsertQuery = `INSERT INTO authentication (account, created_at, expires_at, id_token_hash, ip_address, ip_address_country, ip_address_city, user_agent) SELECT a.id, $2, $3, $4, $5, $6, $7, $8 FROM account a WHERE a.id = $1 AND NOT a.locked FOR SHARE RETURNING id;`
 	// A query of its own, so that a service that does not record the details names no column its
-	// schema may not have.
-	authenticationInsertWithDetailsQuery = `INSERT INTO authentication (account, created_at, expires_at, id_token_hash, ip_address, ip_address_country, ip_address_city, user_agent, email_address, method_references) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id;`
+	// schema may not have. The account must also still have the address signed in with: one given
+	// another address since belongs to whoever has that address now.
+	authenticationInsertWithDetailsQuery = `INSERT INTO authentication (account, created_at, expires_at, id_token_hash, ip_address, ip_address_country, ip_address_city, user_agent, email_address, method_references) SELECT a.id, $2, $3, $4, $5, $6, $7, $8, $9::text, $10 FROM account a WHERE a.id = $1 AND NOT a.locked AND a.email_address = $9::text::citext FOR SHARE RETURNING id;`
 	authenticationSelectRefreshQuery     = `SELECT au.ended, au.expires_at, au.created_at, au.dbsc_public_key, au.session_expires_at, a.id, a.email_address, a.locked, COALESCE(a.roles, '{}'::text[]) AS roles FROM authentication au JOIN account a ON a.id = au.account WHERE au.id = $1;`
 	// The key is written only where none is: a session bound to one device is never moved to another.
 	authenticationUpdateWithDbscPublicKeyQuery       = `UPDATE authentication SET dbsc_public_key = $1 WHERE id = $2 AND dbsc_public_key IS NULL;`
@@ -41,6 +49,9 @@ const (
 	authenticationSelectIdTokenHashUsedQuery         = `SELECT EXISTS (SELECT 1 FROM authentication WHERE id_token_hash = $1);` //nolint:gosec // A query naming a column, not a credential.
 )
 
+// InsertAuthentication inserts a sign-in of the account, refused with databaseErrors.ErrAccountChanged
+// where the account is locked or gone, and with databaseErrors.ErrIdTokenAlreadyUsed where the token
+// the hash names made one already.
 func InsertAuthentication(
 	ctx context.Context,
 	accountId string,
@@ -54,7 +65,9 @@ func InsertAuthentication(
 
 // InsertAuthenticationWithDetails is InsertAuthentication recording the details of the sign-in in the
 // same row, so that an authentication is never there without them. The authentication table needs
-// the email_address and method_references columns of authenticationPkg.Authentication.
+// the email_address and method_references columns of authenticationPkg.Authentication. The details'
+// address is the account's, as the sign-in read it: an account that no longer has it is refused with
+// databaseErrors.ErrAccountChanged, as a locked one is.
 func InsertAuthenticationWithDetails(
 	ctx context.Context,
 	accountId string,
@@ -154,6 +167,9 @@ func insertAuthentication(
 
 	var authenticationId string
 	if err := row.Scan(&authenticationId); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, altshiftErrors.NewWithTrace(fmt.Errorf("%w: %w", databaseErrors.ErrAccountChanged, err))
+		}
 		if isIdTokenUniqueViolation(err) {
 			return nil, altshiftErrors.NewWithTrace(fmt.Errorf("%w: %w", databaseErrors.ErrIdTokenAlreadyUsed, err))
 		}

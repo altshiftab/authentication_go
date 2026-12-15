@@ -8,6 +8,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -369,6 +370,13 @@ func TestInsertAuthenticationWithDetails(t *testing.T) {
 				t.Fatalf("%s: insert account: %v", testCase.name, err)
 			}
 
+			// The details are of a sign-in at the account's own address, which the insert requires.
+			if testCase.details != nil {
+				details := *testCase.details
+				details.EmailAddress = account.EmailAddress
+				testCase.details = &details
+			}
+
 			idTokenHash := []byte(rand.Text())
 			var authentication *authenticationPkg.Authentication
 			if testCase.details != nil {
@@ -417,4 +425,202 @@ func countAuthentications(t *testing.T, db *sql.DB, accountId string) int {
 	}
 
 	return count
+}
+
+// insertAuthenticationFor inserts a sign-in of the account, with the details of a sign-in at
+// emailAddress where withDetails says so.
+func insertAuthenticationFor(t *testing.T, db *sql.DB, accountId string, emailAddress string, withDetails bool) (*authenticationPkg.Authentication, error) {
+	t.Helper()
+
+	if !withDetails {
+		return database.InsertAuthentication(t.Context(), accountId, []byte(rand.Text()), time.Hour, nil, db)
+	}
+
+	return database.InsertAuthenticationWithDetails(
+		t.Context(),
+		accountId,
+		[]byte(rand.Text()),
+		time.Hour,
+		nil,
+		&authenticationPkg.Details{EmailAddress: emailAddress, MethodReferences: []string{"otp"}},
+		db,
+	)
+}
+
+// A sign-in is not recorded for an account that is locked, gone, or -- where the details are
+// recorded -- no longer at the address signed in with, whatever the sign-in read of it earlier.
+func TestInsertAuthentication_RefusedForChangedAccount(t *testing.T) {
+	t.Parallel()
+
+	db := apiKeyTesting.Db(t)
+
+	testCases := []struct {
+		name         string
+		withDetails  bool
+		change       string
+		otherAddress bool
+		removed      bool
+		wantErr      error
+	}{
+		{name: "an unlocked account", wantErr: nil},
+		{name: "an unlocked account, with details", withDetails: true, wantErr: nil},
+		{name: "a locked account", change: `UPDATE account SET locked = true WHERE id = $1;`, wantErr: databaseErrors.ErrAccountChanged},
+		{name: "a locked account, with details", withDetails: true, change: `UPDATE account SET locked = true WHERE id = $1;`, wantErr: databaseErrors.ErrAccountChanged},
+		{name: "another address, with details", withDetails: true, otherAddress: true, wantErr: databaseErrors.ErrAccountChanged},
+		{name: "a removed account", removed: true, wantErr: databaseErrors.ErrAccountChanged},
+		{name: "a removed account, with details", withDetails: true, removed: true, wantErr: databaseErrors.ErrAccountChanged},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			account, err := apiKeyTesting.InsertAccount(t.Context(), db, strings.ToLower(rand.Text())+"@example.test")
+			if err != nil {
+				t.Fatalf("%s: insert account: %v", testCase.name, err)
+			}
+			if testCase.change != "" {
+				if _, err := db.ExecContext(t.Context(), testCase.change, account.Id); err != nil {
+					t.Fatalf("%s: change: %v", testCase.name, err)
+				}
+			}
+			if testCase.removed {
+				if _, err := db.ExecContext(t.Context(), `DELETE FROM account WHERE id = $1;`, account.Id); err != nil {
+					t.Fatalf("%s: remove: %v", testCase.name, err)
+				}
+			}
+
+			emailAddress := account.EmailAddress
+			if testCase.otherAddress {
+				emailAddress = strings.ToLower(rand.Text()) + "@example.test"
+			}
+
+			authentication, err := insertAuthenticationFor(t, db, account.Id, emailAddress, testCase.withDetails)
+			if !errors.Is(err, testCase.wantErr) {
+				t.Fatalf("%s: got %v, want %v", testCase.name, err, testCase.wantErr)
+			}
+
+			wantCount := 0
+			if testCase.wantErr == nil {
+				wantCount = 1
+				if authentication == nil || authentication.Id == "" {
+					t.Fatalf("%s: got %+v, want an authentication", testCase.name, authentication)
+				}
+			}
+			if count := countAuthentications(t, db, account.Id); count != wantCount {
+				t.Errorf("%s: %d authentications, want %d", testCase.name, count, wantCount)
+			}
+		})
+	}
+}
+
+// A sign-in that inserts while a change to its account is under way waits for the change, and is
+// recorded only if the account it then finds is one it may sign in to. What is tested is the race the
+// lock closes: a sign-in that read the account before a lock and inserts after the lock has ended
+// the account's authentications, which the lock would never see.
+func TestInsertAuthentication_WaitsForChangeUnderWay(t *testing.T) {
+	t.Parallel()
+
+	db := apiKeyTesting.Db(t)
+
+	testCases := []struct {
+		name        string
+		withDetails bool
+		change      string
+		commit      bool
+		wantErr     error
+	}{
+		{name: "a lock committed", change: `UPDATE account SET locked = true WHERE id = $1;`, commit: true, wantErr: databaseErrors.ErrAccountChanged},
+		{name: "a lock committed, with details", withDetails: true, change: `UPDATE account SET locked = true WHERE id = $1;`, commit: true, wantErr: databaseErrors.ErrAccountChanged},
+		{name: "a lock rolled back", change: `UPDATE account SET locked = true WHERE id = $1;`, wantErr: nil},
+		{name: "an address change committed, with details", withDetails: true, change: `UPDATE account SET email_address = 'changed.' || email_address WHERE id = $1;`, commit: true, wantErr: databaseErrors.ErrAccountChanged},
+		{name: "a name change committed", change: `UPDATE account SET name = 'Example' WHERE id = $1;`, commit: true, wantErr: nil},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			account, err := apiKeyTesting.InsertAccount(t.Context(), db, strings.ToLower(rand.Text())+"@example.test")
+			if err != nil {
+				t.Fatalf("%s: insert account: %v", testCase.name, err)
+			}
+
+			// The change, as the account cruders make one: the account row is locked first, and the
+			// account's authentications ended after, in the same transaction.
+			transaction, err := db.BeginTx(t.Context(), nil)
+			if err != nil {
+				t.Fatalf("%s: begin: %v", testCase.name, err)
+			}
+			defer func() { _ = transaction.Rollback() }()
+
+			var changerPid int
+			if err := transaction.QueryRowContext(t.Context(), `SELECT pg_backend_pid();`).Scan(&changerPid); err != nil {
+				t.Fatalf("%s: backend pid: %v", testCase.name, err)
+			}
+			if _, err := transaction.ExecContext(t.Context(), testCase.change, account.Id); err != nil {
+				t.Fatalf("%s: change: %v", testCase.name, err)
+			}
+
+			var waitGroup sync.WaitGroup
+			var insertErr error
+			waitGroup.Go(func() {
+				_, insertErr = insertAuthenticationFor(t, db, account.Id, account.EmailAddress, testCase.withDetails)
+			})
+
+			// The sign-in is to be waiting on the change before the change ends anything: otherwise
+			// the order tested is not the one the race needs.
+			deadline := time.Now().Add(10 * time.Second)
+			for {
+				var waiting bool
+				if err := db.QueryRowContext(
+					t.Context(),
+					`SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) AND query LIKE 'INSERT INTO authentication%');`,
+					changerPid,
+				).Scan(&waiting); err != nil {
+					t.Fatalf("%s: select waiting: %v", testCase.name, err)
+				}
+				if waiting {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("%s: the sign-in never waited on the change", testCase.name)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+
+			if _, err := transaction.ExecContext(
+				t.Context(),
+				`UPDATE authentication SET ended = true, ended_at = now() WHERE account = $1 AND NOT ended;`,
+				account.Id,
+			); err != nil {
+				t.Fatalf("%s: end authentications: %v", testCase.name, err)
+			}
+			if testCase.commit {
+				err = transaction.Commit()
+			} else {
+				err = transaction.Rollback()
+			}
+			if err != nil {
+				t.Fatalf("%s: end transaction: %v", testCase.name, err)
+			}
+
+			waitGroup.Wait()
+			if !errors.Is(insertErr, testCase.wantErr) {
+				t.Fatalf("%s: got %v, want %v", testCase.name, insertErr, testCase.wantErr)
+			}
+
+			var running int
+			if err := db.QueryRowContext(
+				t.Context(),
+				`SELECT count(*) FROM authentication au JOIN account a ON a.id = au.account WHERE au.account = $1 AND NOT au.ended AND a.locked;`,
+				account.Id,
+			).Scan(&running); err != nil {
+				t.Fatalf("%s: count running: %v", testCase.name, err)
+			}
+			if running != 0 {
+				t.Errorf("%s: %d authentications running for a locked account", testCase.name, running)
+			}
+		})
+	}
 }

@@ -320,6 +320,17 @@ func (m *Manager) CreateSession(
 				),
 			}
 		}
+		// Locked or changed since it was read above. Signing in again says which, if either still
+		// holds.
+		if errors.Is(err, databaseErrors.ErrAccountChanged) {
+			return nil, &response_error.ResponseError{
+				ClientError: wrappedErr,
+				ProblemDetail: problem_detail.New(
+					http.StatusConflict,
+					problem_detail_config.WithDetail("The account changed during the sign-in. Sign in again."),
+				),
+			}
+		}
 		return nil, &response_error.ResponseError{ServerError: wrappedErr}
 	}
 	if authentication == nil {

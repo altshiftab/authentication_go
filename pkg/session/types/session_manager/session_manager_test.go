@@ -383,6 +383,14 @@ func TestManager_CreateSession(t *testing.T) {
 			wantDetail:   "This sign-in link has already been used.",
 		},
 		{
+			name:         "account changed since it was read",
+			authMethod:   authentication_method.Sso,
+			emailAddress: testEmail,
+			stubs:        &stubs{account: newAccount(), insertAuthErr: databaseErrors.ErrAccountChanged},
+			wantStatus:   409,
+			wantDetail:   "The account changed during the sign-in. Sign in again.",
+		},
+		{
 			name:         "insert authentication error",
 			authMethod:   authentication_method.Sso,
 			emailAddress: testEmail,
