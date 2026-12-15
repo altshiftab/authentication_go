@@ -111,6 +111,12 @@ func apply(
 	}
 
 	for i, operation := range ops {
+		// An add or a replace says what it adds or replaces with (RFC 7644 Sections 3.5.2.1 and
+		// 3.5.2.3): without a value, an operation on a list would empty it.
+		if operation.Op != opRemove && operation.Value.Kind() == 0 {
+			return scim.BadRequest(scim.ScimTypeInvalidSyntax, fmt.Sprintf("Operation %d has no value.", i))
+		}
+
 		if strings.TrimSpace(operation.Path) != "" {
 			if err := applyPath(operation.Op, strings.TrimSpace(operation.Path), operation.Value); err != nil {
 				return fmt.Errorf("operation %d: %w", i, err)
@@ -274,14 +280,15 @@ func User(request *resource.PatchRequest) (*UserChange, error) {
 	return change, nil
 }
 
-// invalidPath refuses a path to an attribute the store keeps, written in a form not read here.
+// invalidPath refuses a path to an attribute the store keeps, written in a form not read here. The
+// path is quoted without its value filter, which may name an address.
 func invalidPath(rawPath string, reason string) error {
-	return scim.BadRequest(scim.ScimTypeInvalidPath, fmt.Sprintf("The path %q is not supported: %s.", rawPath, reason))
+	return scim.BadRequest(scim.ScimTypeInvalidPath, fmt.Sprintf("The path %q is not supported: %s.", filter.DescribePath(rawPath), reason))
 }
 
 // unreadablePath refuses a path that could not be read, as invalidPath.
 func unreadablePath(rawPath string, err error) error {
-	return fmt.Errorf("%w: %w", scim.BadRequest(scim.ScimTypeInvalidPath, fmt.Sprintf("The path %q is not supported.", rawPath)), err)
+	return fmt.Errorf("%w: %w", scim.BadRequest(scim.ScimTypeInvalidPath, fmt.Sprintf("The path %q is not supported.", filter.DescribePath(rawPath))), err)
 }
 
 func applyUserPath(change *UserChange, op string, rawPath string, path string, value jsontext.Value) error {
@@ -355,8 +362,8 @@ func setString(field **string, op string, value jsontext.Value, name string) err
 	return nil
 }
 
-// applyName sets the parts of a name the value has, for an add; all of them, for a replace, so that a
-// part the value does not have is removed; and removes them all, for a remove.
+// applyName sets the parts of a name the value has, for an add or a replace, leaving a part the value
+// does not have as it is (RFC 7644 Section 3.5.2.3); and removes them all, for a remove.
 func applyName(change *UserChange, op string, value jsontext.Value) error {
 	if op == opRemove {
 		change.GivenName = pointer("")
@@ -373,10 +380,6 @@ func applyName(change *UserChange, op string, value jsontext.Value) error {
 		return err
 	}
 
-	if op == opReplace {
-		change.GivenName = pointer("")
-		change.FamilyName = pointer("")
-	}
 	for _, part := range parts {
 		switch strings.ToLower(part.name) {
 		case "givenname":
@@ -408,7 +411,8 @@ func decodeEmails(value jsontext.Value) ([]*resource.Email, error) {
 			return nil, err
 		}
 		return []*resource.Email{&email}, nil
-	case 'n':
+	case 'n', 0:
+		// None named: a remove without a value, which removes them all.
 		return nil, nil
 	default:
 	}

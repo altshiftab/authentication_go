@@ -159,6 +159,12 @@ func TestCanonicalPath(t *testing.T) {
 		{name: "a value filter", path: `emails[type eq "work"].value`, want: `emails[type eq "work"].value`},
 		{name: "a value filter, spaced and cased", path: `emails[ Type  eq "WORK" ]`, want: `emails[type eq "work"]`},
 		{name: "a member by id", path: `members[value eq "ABC"]`, want: `members[value eq "abc"]`},
+		// Characters whose lowercase is longer or shorter in UTF-8: the brackets are found where they
+		// are in the path as written.
+		{name: "a value lowercased longer", path: `emails[type eq "ȺȺ"]`, want: `emails[type eq "ⱥⱥ"]`},
+		{name: "a value lowercased longer, then a sub-attribute", path: `emails[type eq "ȺȺȺ"].Value`, want: `emails[type eq "ⱥⱥⱥ"].value`},
+		{name: "a value lowercased shorter", path: "emails[type eq \"\u212a\u212a\"].value", want: `emails[type eq "kk"].value`},
+		{name: "an attribute lowercased longer", path: `Ⱥ[type eq "x"].Ⱥ`, want: `ⱥ[type eq "x"].ⱥ`},
 		{name: "a value filter of two", path: `emails[type eq "work" and primary eq true]`, wantErr: true},
 		{name: "a value filter of another operator", path: `emails[type ne "work"]`, wantErr: true},
 	}
@@ -176,6 +182,96 @@ func TestCanonicalPath(t *testing.T) {
 			}
 			if err != nil || got != testCase.want {
 				t.Fatalf("%s: got %q, %v, want %q", testCase.name, got, err, testCase.want)
+			}
+		})
+	}
+}
+
+// A refusal quotes the path without its value filter's comparison, which may be an address.
+func TestDescribePath(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name string
+		path string
+		want string
+	}{
+		{name: "no value filter", path: "name.givenName", want: "name.givenName"},
+		{name: "a value filter", path: `emails[value eq "someone@example.com"]`, want: "emails[…]"},
+		{name: "a value filter, then a sub-attribute", path: `emails[value eq "someone@example.com"].type`, want: "emails[…].type"},
+		{name: "a bracket not closed", path: `emails[value eq "someone@example.com"`, want: "emails[…]"},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := DescribePath(testCase.path); got != testCase.want {
+				t.Fatalf("%s: got %q, want %q", testCase.name, got, testCase.want)
+			}
+		})
+	}
+}
+
+// The refusals of a filter or a path never carry what a value filter compares with.
+func TestRefusalsLeaveOutTheValueFilter(t *testing.T) {
+	t.Parallel()
+
+	const address = "someone@example.com"
+
+	testCases := []struct {
+		name string
+		do   func() error
+	}{
+		{
+			name: "an attribute not filtered on",
+			do: func() error {
+				_, err := Parse(`emails[value eq "`+address+`"].type eq "work"`, scim.SchemaUser, testPaths)
+				return err
+			},
+		},
+		{
+			name: "no operator",
+			do: func() error {
+				_, err := Parse(`emails[type eq "work"].value`, scim.SchemaUser, map[string]*Attribute{
+					`emails[type eq "work"].value`: {Name: "emails.value", Type: TypeString},
+				})
+				return err
+			},
+		},
+		{
+			name: "a value filter of two",
+			do: func() error {
+				_, err := CanonicalPath(`emails[value eq "`+address+`" and type eq "work"]`, scim.SchemaUser)
+				return err
+			},
+		},
+		{
+			name: "a value filter of another operator",
+			do: func() error {
+				_, err := CanonicalPath(`emails[value ne "`+address+`"]`, scim.SchemaUser)
+				return err
+			},
+		},
+		{
+			name: "a bracket not closed",
+			do: func() error {
+				_, err := CanonicalPath(`emails]value eq "`+address+`"[`, scim.SchemaUser)
+				return err
+			},
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			err := testCase.do()
+			if err == nil {
+				t.Fatalf("%s: expected a refusal", testCase.name)
+			}
+			if strings.Contains(err.Error(), address) {
+				t.Fatalf("%s: the refusal quotes the address: %v", testCase.name, err)
 			}
 		})
 	}

@@ -141,14 +141,14 @@ func (p *parser) condition(schemaUrn string, paths map[string]*Attribute) (*Cond
 
 	attribute, ok := paths[path]
 	if !ok || attribute == nil {
-		return nil, invalid(fmt.Sprintf("%q cannot be filtered on.", rawPath))
+		return nil, invalid(fmt.Sprintf("%q cannot be filtered on.", DescribePath(rawPath)))
 	}
 
 	p.skipSpaces()
 	operator := p.word()
 	if !strings.EqualFold(operator, "eq") {
 		if operator == "" {
-			return nil, invalid(fmt.Sprintf("Expected an operator after %q.", rawPath))
+			return nil, invalid(fmt.Sprintf("Expected an operator after %q.", DescribePath(rawPath)))
 		}
 		return nil, invalid(fmt.Sprintf("The operator %q is not supported; only \"eq\" is.", operator))
 	}
@@ -170,11 +170,11 @@ func (p *parser) condition(schemaUrn string, paths map[string]*Attribute) (*Cond
 				return &Condition{Attribute: attribute.Name, Value: strings.EqualFold(typed, "true")}, nil
 			}
 		}
-		return nil, invalid(fmt.Sprintf("%q is compared with true or false.", rawPath))
+		return nil, invalid(fmt.Sprintf("%q is compared with true or false.", DescribePath(rawPath)))
 	default:
 		typed, ok := value.(string)
 		if !ok {
-			return nil, invalid(fmt.Sprintf("%q is compared with a string.", rawPath))
+			return nil, invalid(fmt.Sprintf("%q is compared with a string.", DescribePath(rawPath)))
 		}
 		return &Condition{Attribute: attribute.Name, Value: typed}, nil
 	}
@@ -283,16 +283,17 @@ func CanonicalPath(rawPath string, schemaUrn string) (string, error) {
 	if prefix := schemaUrn + ":"; len(rawPath) > len(prefix) && strings.EqualFold(rawPath[:len(prefix)], prefix) {
 		rawPath = rawPath[len(prefix):]
 	}
-	path := strings.ToLower(rawPath)
 
-	open := strings.IndexByte(path, '[')
+	// The brackets are found in the path as written: lowercasing changes the length of some
+	// characters, so an offset in the lowercased path is not one in rawPath.
+	open := strings.IndexByte(rawPath, '[')
 	if open < 0 {
-		return path, nil
+		return strings.ToLower(rawPath), nil
 	}
 
-	closing := strings.LastIndexByte(path, ']')
+	closing := strings.LastIndexByte(rawPath, ']')
 	if closing < open {
-		return "", invalid(fmt.Sprintf("%q is not a valid path.", rawPath))
+		return "", invalid(fmt.Sprintf("%q is not a valid path.", DescribePath(rawPath)))
 	}
 
 	// The value filter, read as a filter of its own over the attribute's sub-attributes, which here
@@ -307,7 +308,7 @@ func CanonicalPath(rawPath string, schemaUrn string) (string, error) {
 	subAttribute := strings.ToLower(inner.input[start:inner.position])
 	inner.skipSpaces()
 	if !strings.EqualFold(inner.word(), "eq") || subAttribute == "" {
-		return "", invalid(fmt.Sprintf("The value filter of %q is not supported; only one comparison with \"eq\" is.", rawPath))
+		return "", invalid(fmt.Sprintf("The value filter of %q is not supported; only one comparison with \"eq\" is.", DescribePath(rawPath)))
 	}
 	inner.skipSpaces()
 	value, err := inner.value()
@@ -316,7 +317,7 @@ func CanonicalPath(rawPath string, schemaUrn string) (string, error) {
 	}
 	inner.skipSpaces()
 	if !inner.done() {
-		return "", invalid(fmt.Sprintf("The value filter of %q is not supported; only one comparison with \"eq\" is.", rawPath))
+		return "", invalid(fmt.Sprintf("The value filter of %q is not supported; only one comparison with \"eq\" is.", DescribePath(rawPath)))
 	}
 
 	encodedValue, err := json.Marshal(value)
@@ -324,5 +325,22 @@ func CanonicalPath(rawPath string, schemaUrn string) (string, error) {
 		return "", fmt.Errorf("json marshal (value filter value): %w", err)
 	}
 
-	return path[:open] + "[" + subAttribute + " eq " + strings.ToLower(string(encodedValue)) + "]" + path[closing+1:], nil
+	return strings.ToLower(rawPath[:open]) + "[" + subAttribute + " eq " + strings.ToLower(string(encodedValue)) + "]" +
+		strings.ToLower(rawPath[closing+1:]), nil
+}
+
+// DescribePath is a path as a refusal quotes it: with a value filter's comparison left out, since
+// what it compares with may be the person's, such as an address, and a refusal is logged.
+func DescribePath(rawPath string) string {
+	open := strings.IndexAny(rawPath, "[]")
+	if open < 0 {
+		return rawPath
+	}
+
+	closing := strings.LastIndexByte(rawPath, ']')
+	if closing <= open {
+		return rawPath[:open] + "[…]"
+	}
+
+	return rawPath[:open] + "[…]" + rawPath[closing+1:]
 }

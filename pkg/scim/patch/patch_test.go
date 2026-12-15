@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/altshiftab/authentication_go/pkg/scim"
@@ -75,9 +76,14 @@ func TestUser(t *testing.T) {
 			want: &UserChange{DisplayName: ptr("Last")},
 		},
 		{
-			name: "a name replaced whole removes the part not given",
+			name: "a name replaced leaves the part not given (RFC 7644 Section 3.5.2.3)",
 			body: `{"Operations":[{"op":"replace","path":"name","value":{"givenName":"Given","formatted":"Ignored"}}]}`,
-			want: &UserChange{GivenName: ptr("Given"), FamilyName: ptr("")},
+			want: &UserChange{GivenName: ptr("Given")},
+		},
+		{
+			name: "a name replaced without a path leaves the part not given",
+			body: `{"Operations":[{"op":"replace","value":{"name":{"familyName":"Family"}}}]}`,
+			want: &UserChange{FamilyName: ptr("Family")},
 		},
 		{
 			name: "a name added sets the parts given",
@@ -115,6 +121,18 @@ func TestUser(t *testing.T) {
 			want: &UserChange{WorkEmail: ptr("")},
 		},
 		{
+			name: "the addresses removed, without a value",
+			body: `{"Operations":[{"op":"remove","path":"emails"}]}`,
+			want: &UserChange{WorkEmail: ptr("")},
+		},
+		{
+			name: "the addresses removed, then one added",
+			body: `{"Operations":[
+				{"op":"remove","path":"emails"},
+				{"op":"add","path":"emails","value":[{"type":"work","value":"w@example.com"}]}]}`,
+			want: &UserChange{WorkEmail: ptr("w@example.com")},
+		},
+		{
 			name: "attributes not kept",
 			body: `{"Operations":[
 				{"op":"replace","path":"title","value":"Engineer"},
@@ -133,6 +151,9 @@ func TestUser(t *testing.T) {
 		{name: "no operations", body: `{"Operations":[]}`, wantScimType: scim.ScimTypeInvalidSyntax},
 		{name: "an unknown op", body: `{"Operations":[{"op":"move","path":"displayName","value":"x"}]}`, wantScimType: scim.ScimTypeInvalidSyntax},
 		{name: "a remove without a path", body: `{"Operations":[{"op":"remove"}]}`, wantScimType: scim.ScimTypeNoTarget},
+		{name: "a replace without a value", body: `{"Operations":[{"op":"replace","path":"emails"}]}`, wantScimType: scim.ScimTypeInvalidSyntax},
+		{name: "an add without a value", body: `{"Operations":[{"op":"add","path":"name"}]}`, wantScimType: scim.ScimTypeInvalidSyntax},
+		{name: "an add without a path or a value", body: `{"Operations":[{"op":"add"}]}`, wantScimType: scim.ScimTypeInvalidSyntax},
 		{name: "a value without a path that is no object", body: `{"Operations":[{"op":"replace","value":"x"}]}`, wantScimType: scim.ScimTypeInvalidValue},
 		{name: "the user name removed", body: `{"Operations":[{"op":"remove","path":"userName"}]}`, wantScimType: scim.ScimTypeInvalidValue},
 		{name: "the user name emptied", body: `{"Operations":[{"op":"replace","path":"userName","value":""}]}`, wantScimType: scim.ScimTypeInvalidValue},
@@ -154,6 +175,10 @@ func TestUser(t *testing.T) {
 				scimError, ok := errors.AsType[*scim.Error](err)
 				if !ok || scimError.Status != http.StatusBadRequest || scimError.ScimType != testCase.wantScimType {
 					t.Fatalf("%s: got %v, want a %s refusal", testCase.name, err, testCase.wantScimType)
+				}
+				// A refusal is logged: it quotes no address the request named, not even in a path.
+				if strings.Contains(err.Error(), "@example.com") {
+					t.Fatalf("%s: the refusal quotes an address: %v", testCase.name, err)
 				}
 				return
 			}
@@ -244,7 +269,10 @@ func TestGroup(t *testing.T) {
 		},
 		{name: "the display name removed", body: `{"Operations":[{"op":"remove","path":"displayName"}]}`, wantScimType: scim.ScimTypeInvalidValue},
 		{name: "a member without a value", body: `{"Operations":[{"op":"add","path":"members","value":[{"display":"x"}]}]}`, wantScimType: scim.ScimTypeInvalidValue},
-		{name: "an add by path", body: `{"Operations":[{"op":"add","path":"members[value eq \"a\"]"}]}`, wantScimType: scim.ScimTypeInvalidPath},
+		{name: "an add by path", body: `{"Operations":[{"op":"add","path":"members[value eq \"a\"]","value":"a"}]}`, wantScimType: scim.ScimTypeInvalidPath},
+		{name: "a replace of the members without a value", body: `{"Operations":[{"op":"replace","path":"members"}]}`, wantScimType: scim.ScimTypeInvalidSyntax},
+		{name: "an add of members without a value", body: `{"Operations":[{"op":"add","path":"members"}]}`, wantScimType: scim.ScimTypeInvalidSyntax},
+		{name: "a member removed by a path naming an address", body: `{"Operations":[{"op":"remove","path":"members[display eq \"a@example.com\"]"}]}`, wantScimType: scim.ScimTypeInvalidPath},
 		{name: "a member's sub-attribute", body: `{"Operations":[{"op":"replace","path":"members.display","value":"x"}]}`, wantScimType: scim.ScimTypeInvalidPath},
 	}
 
@@ -257,6 +285,10 @@ func TestGroup(t *testing.T) {
 				scimError, ok := errors.AsType[*scim.Error](err)
 				if !ok || scimError.Status != http.StatusBadRequest || scimError.ScimType != testCase.wantScimType {
 					t.Fatalf("%s: got %v, want a %s refusal", testCase.name, err, testCase.wantScimType)
+				}
+				// A refusal is logged: it quotes no address the request named, not even in a path.
+				if strings.Contains(err.Error(), "@example.com") {
+					t.Fatalf("%s: the refusal quotes an address: %v", testCase.name, err)
 				}
 				return
 			}
